@@ -108,6 +108,13 @@ async function main() {
   ok('unsubscribe');
   equal((await mayaRoom.request('who')).members.length, 1, 'left the members');
 
+  // A kick reaches the channel's last subscriber, routed by its family.
+  const solo = maya.channel('rooms', 'room:solo');
+  await within(2000, solo.subscribe(), 'subscribe solo');
+  const kicked = new Promise((resolve) => solo.onKicked(resolve));
+  solo.request('kick-me').catch(() => {});
+  equal(await within(2000, kicked, 'kick'), 'test', 'kicked as the last subscriber');
+
   // A refused token never opens.
   const bad = socketFor('bad');
   bad.quietErrors = true;

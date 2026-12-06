@@ -218,15 +218,17 @@ fn membersOf(channel: string): string[] {
     return out
 }
 
-// Takes a connection out of `channel` and sends it `__kicked__`.
+// Takes a connection out of `channel` and sends it `__kicked__`. The family is read first: leaving forgets it once the
+// channel is empty, and a client routes the frame by it.
 fn kick(connId: string, channel: string, reason: string): bool {
     let fd: int = fdOfId(connId)
+    let family: string = familyOf(channel)
     if (fd < 0 || !leave(fd, channel)) {
         return false
     }
 
     let detail: json.Value = { reason: reason }
-    ws.send(socketOf(fd), frame("__kicked__", detail, channelMeta(channel, familyOf(channel))))
+    ws.send(socketOf(fd), frame("__kicked__", detail, channelMeta(channel, family)))
     return true
 }
 

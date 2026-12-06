@@ -44,6 +44,11 @@ struct Chat {
             return livething.reply({ members: list })
         }
 
+        if (name == "kick-me" && !channel.isEmpty()) {
+            livething.kick(c.id, channel, "test")
+            return livething.reply({})
+        }
+
         if (name == "add") {
             // A sum written inside the literal encodes as null: DexLang wants a local.
             let sum: int = payload["a"].asInt() + payload["b"].asInt()

@@ -130,3 +130,7 @@ needs.
 `dex get github.com/ensamuel7/dex-modules/dexqu` then picks it up as the latest
 release. Never move or delete a tag once pushed: every project that fetched it
 has its checksum in `dex.sum`, and a moved tag fails their builds.
+
+## License
+
+MIT, by Enoch Sutherland. See [LICENSE](LICENSE).

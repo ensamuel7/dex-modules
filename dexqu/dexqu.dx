@@ -60,6 +60,11 @@ enum Node {
     Compound(string, Select)
     Cte(string, Select)
     CteMaterialized(string, Select)
+    DateOf(Node)
+    WeekStart(Node)
+    DaysBetween(Node, Node)
+    Round(Node, int)
+    Filter(Node, Node)
     Bad(string)
 }
 
@@ -207,6 +212,13 @@ struct Expr {
     // varchar(20) or numeric(10, 2).
     fn cast(sqlType: string): Expr {
         return wrap(Node.Cast(self.node, sqlType))
+    }
+
+    // An aggregate over only the rows the condition holds for: FILTER (WHERE c)
+    // on Postgres and SQLite (3.30+). MySQL has no FILTER, so there its argument
+    // becomes CASE WHEN c THEN x END, which the aggregate skips when NULL.
+    fn filter(cond: Expr): Expr {
+        return wrap(Node.Filter(self.node, cond.node))
     }
 
     // A window function: count().over([col("team")], [col("score").desc()]).
@@ -357,6 +369,28 @@ fn lower(e: Expr): Expr {
 
 fn upper(e: Expr): Expr {
     return wrap(Node.Call("UPPER", [e.node]))
+}
+
+// The date of a timestamp, or of 'YYYY-MM-DD' text: CAST(x AS date) on
+// Postgres, date(x) on SQLite, DATE(x) on MySQL. Each is written YYYY-MM-DD.
+fn date(e: Expr): Expr {
+    return wrap(Node.DateOf(e.node))
+}
+
+// The Monday of the week a timestamp or date falls in, as a date.
+fn weekStart(e: Expr): Expr {
+    return wrap(Node.WeekStart(e.node))
+}
+
+// Days from one timestamp or date to another, with the fraction of a day.
+fn daysBetween(from: Expr, to: Expr): Expr {
+    return wrap(Node.DaysBetween(from.node, to.node))
+}
+
+// A number rounded to a number of decimal places. Postgres rounds only
+// numeric to places, so there it is cast first.
+fn round(e: Expr, places: int): Expr {
+    return wrap(Node.Round(e.node, places))
 }
 
 // A subquery used as a value, or with alias() as a table in fromExpr.
@@ -1366,6 +1400,9 @@ struct Renderer {
             case Node.Raw(_, _): {
                 self.wrapped(sb, n)
             }
+            case Node.DaysBetween(_, _): {
+                self.wrapped(sb, n)
+            }
             case Node.Concat(_): {
                 if (self.d == Dialect.MySQL) {
                     self.node(sb, n)
@@ -1606,6 +1643,32 @@ struct Renderer {
                     self.ident(sb, column)
                 }
             }
+            case Node.DateOf(a): {
+                self.dateOf(sb, a)
+            }
+            case Node.WeekStart(a): {
+                self.weekStart(sb, a)
+            }
+            case Node.DaysBetween(a, b): {
+                self.daysBetween(sb, a, b)
+            }
+            case Node.Round(a, places): {
+                sb.append("ROUND(")
+                if (self.d == Dialect.Postgres) {
+                    sb.append("CAST(")
+                    self.node(sb, a)
+                    sb.append(" AS numeric)")
+                } else {
+                    self.node(sb, a)
+                }
+
+                sb.append(", ")
+                sb.append(places)
+                sb.append(")")
+            }
+            case Node.Filter(agg, cond): {
+                self.filtered(sb, agg, cond)
+            }
             case Node.Bad(message): {
                 self.fail(message)
                 return
@@ -1613,6 +1676,93 @@ struct Renderer {
             default: {
                 self.fail("internal: a clause node outside its clause")
                 return
+            }
+        }
+    }
+
+    fn dateOf(sb: StringBuilder, a: Node): void {
+        if (self.d == Dialect.Postgres) {
+            sb.append("CAST(")
+            self.node(sb, a)
+            sb.append(" AS date)")
+        } else if (self.d == Dialect.SQLite) {
+            sb.append("date(")
+            self.node(sb, a)
+            sb.append(")")
+        } else {
+            sb.append("DATE(")
+            self.node(sb, a)
+            sb.append(")")
+        }
+    }
+
+    // SQLite's 'weekday 0' moves forward to a Sunday, or stays on one, so six
+    // days back from it is the Monday. MySQL's WEEKDAY counts from Monday as 0.
+    fn weekStart(sb: StringBuilder, a: Node): void {
+        if (self.d == Dialect.Postgres) {
+            sb.append("CAST(date_trunc('week', CAST(")
+            self.node(sb, a)
+            sb.append(" AS timestamp)) AS date)")
+        } else if (self.d == Dialect.SQLite) {
+            sb.append("date(")
+            self.node(sb, a)
+            sb.append(", 'weekday 0', '-6 days')")
+        } else {
+            sb.append("DATE_SUB(DATE(")
+            self.node(sb, a)
+            sb.append("), INTERVAL WEEKDAY(")
+            self.node(sb, a)
+            sb.append(") DAY)")
+        }
+    }
+
+    // Whole seconds on every dialect, so the same rows give the same days: SQLite's
+    // julianday carries float error, and MySQL's integer / is a DECIMAL of four
+    // places, where 86400e0 makes it a double.
+    fn daysBetween(sb: StringBuilder, a: Node, b: Node): void {
+        if (self.d == Dialect.Postgres) {
+            sb.append("(EXTRACT(EPOCH FROM ")
+            self.node(sb, b)
+            sb.append(") - EXTRACT(EPOCH FROM ")
+            self.node(sb, a)
+            sb.append(")) / 86400")
+        } else if (self.d == Dialect.SQLite) {
+            sb.append("(strftime('%s', ")
+            self.node(sb, b)
+            sb.append(") - strftime('%s', ")
+            self.node(sb, a)
+            sb.append(")) / 86400.0")
+        } else {
+            sb.append("TIMESTAMPDIFF(SECOND, ")
+            self.node(sb, a)
+            sb.append(", ")
+            self.node(sb, b)
+            sb.append(") / 86400e0")
+        }
+    }
+
+    fn filtered(sb: StringBuilder, agg: Node, cond: Node): void {
+        switch (agg) {
+            case Node.Call(name, args): {
+                if (args.len() == 0) {
+                    self.fail("filter() follows an aggregate with an argument, such as countAll() or sum(x)")
+                    return
+                }
+
+                if (self.d != Dialect.MySQL) {
+                    self.node(sb, agg)
+                    sb.append(" FILTER (WHERE ")
+                    self.node(sb, cond)
+                    sb.append(")")
+                    return
+                }
+
+                let rewritten: Node[] = copyNodes(args)
+                rewritten[0] = onlyWhen(args[0], cond)
+                self.node(sb, Node.Call(name, rewritten))
+            }
+            default: {
+                self.fail("filter() follows an aggregate, such as countAll() or sum(x)")
             }
         }
     }
@@ -2061,6 +2211,22 @@ private fn isNil(n: Node): bool {
             return false
         }
     }
+}
+
+// An aggregate's argument, NULL where the condition fails: COUNT(*) counts 1
+// where it holds, and COUNT(DISTINCT x) keeps its DISTINCT outside the CASE.
+private fn onlyWhen(arg: Node, cond: Node): Node {
+    switch (arg) {
+        case Node.Star: {
+            return Node.Case([cond], [Node.Raw("1", noNodes())])
+        }
+        case Node.Prefix(op, inner): {
+            return Node.Prefix(op, Node.Case([cond], [inner]))
+        }
+        default: {}
+    }
+
+    return Node.Case([cond], [arg])
 }
 
 private fn isNullLit(n: Node): bool {

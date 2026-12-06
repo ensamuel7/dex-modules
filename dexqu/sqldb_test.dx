@@ -87,7 +87,10 @@ fn run(conn: int): void throws q.QueryError {
     db.finalize(benched)
     assert(who == "O'Brien; DROP TABLE players; --")
 
-    let page: q.Select = q.from("players").where(q.col("active").eq(q.boolean(true))).orderBy("id").limit(1)
+    let page: q.Select = q.from("players")
+        .where(q.col("active").eq(q.boolean(true)))
+        .orderBy("id")
+        .limit(1)
     let total: int = sqldb.query(conn, page.count().build(LITE))
     assert(db.next(total))
     let n: int = db.col(total, 0)
@@ -109,6 +112,40 @@ fn run(conn: int): void throws q.QueryError {
     }
 
     assert(refused)
+
+    // Monday's week starts on itself, Sunday's six days back.
+    let weeks: q.Select = q.select([
+        q.weekStart(q.text("2026-11-30")),
+        q.weekStart(q.text("2026-12-06 23:59:00")),
+        q.date(q.text("2026-12-02 10:30:00")),
+        q.daysBetween(q.text("2026-12-01 00:00:00"), q.text("2026-12-03 12:00:00")),
+        q.round(q.real(2.0 / 3.0), 2)
+    ])
+    let dates: int = sqldb.query(conn, weeks.build(LITE))
+    assert(db.next(dates))
+    let monday: string = db.col(dates, 0)
+    let sunday: string = db.col(dates, 1)
+    let day: string = db.col(dates, 2)
+    let between: string = db.col(dates, 3)
+    let rounded: string = db.col(dates, 4)
+    db.finalize(dates)
+    assert(monday == "2026-11-30")
+    assert(sunday == "2026-11-30")
+    assert(day == "2026-12-02")
+    assert(between == "2.5")
+    assert(rounded == "0.67")
+
+    let onRed: q.Expr = q.col("team").eq(q.text("red"))
+    let counted: int = sqldb.query(
+        conn,
+        q.from("players")
+            .select([q.countAll().filter(onRed), q.coalesce([q.sum(q.col("score")).filter(onRed.not()), q.raw("0")])])
+            .build(LITE)
+    )
+    assert(db.next(counted))
+    let onRedCount: int = db.col(counted, 0)
+    db.finalize(counted)
+    assert(onRedCount == 1)
 }
 
 fn main(): void {

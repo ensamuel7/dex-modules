@@ -145,13 +145,30 @@ let q1: q.Select = q.from("accounts").fields(reflect.fields(a), reflect.fieldTag
 **On an `Expr`**: `eq neq lt lte gt gte`, `isNull isNotNull`,
 `like notLike ilike notIlike`, `in notIn` (an `Expr[]`), `inSelect notInSelect`,
 `between notBetween`, `and or not`, `plus minus times div concat`, `asc desc`,
-`alias(name)`, `aliasColumns(name, columns)`, `cast(type)`, `over(partitionBy, orderBy)`.
+`alias(name)`, `aliasColumns(name, columns)`, `cast(type)`, `over(partitionBy, orderBy)`,
+`filter(cond)` (on an aggregate).
 `aliasColumns` names a source's columns too, as `unnest(...)` needs:
 `AS "r"("i", "k")`. A cast type may end in `[]`, such as `int4[]`.
 
 **Functions**: `and(list)`, `or(list)`, `not(e)`, `tuple(list)`, `call(name, args)`,
 `count countAll countDistinct sum avg min max coalesce lower upper`, `sub(select)`,
 `exists notExists`, `arrayOf(select)` (`ARRAY(SELECT ...)`, Postgres only), `excluded(column)`, `caseWhen(c, r).when(c, r).orElse(r)` or `.end()`.
+
+**Dates and numbers, written for each dialect**: `date(x)`, `weekStart(x)`,
+`daysBetween(from, to)`, `round(x, places)`. With `filter`, these are what a
+report needs and what databases spell differently, so one query runs on all three:
+
+```dex
+let done: q.Expr = q.date(q.col("t.done_at")).between(q.date(q.text(from)), q.date(q.text(to)))
+let week: q.Expr = q.weekStart(q.col("t.done_at"))
+let weekly: q.Select = q.from("tasks t")
+    .select([
+        week.alias("week"),
+        q.countAll().filter(done).alias("done"),
+        q.round(q.coalesce([q.avg(q.daysBetween(q.col("t.created_at"), q.col("t.done_at"))), q.raw("0")]), 2).alias("days")
+    ])
+    .groupByExpr([week])
+```
 
 **SELECT**: `from(table)` or `select(exprs)`, then `columns(names)`, `select(exprs)`,
 `fields(names, tags)`, `distinct()`, `from(table)`, `fromExpr(e)`,
@@ -196,6 +213,16 @@ forgotten condition rewrites or empties the table. `all()` says that is meant.
 | LATERAL joins | yes | yes (8.0.14+) | refused |
 | `withMaterialized` | yes | refused | yes (3.35+) |
 | `arrayOf` | yes | refused | refused |
+| `date(x)` | `CAST(x AS date)` | `DATE(x)` | `date(x)` |
+| `weekStart(x)`, the Monday | `CAST(date_trunc('week', CAST(x AS timestamp)) AS date)` | `DATE_SUB(DATE(x), INTERVAL WEEKDAY(x) DAY)` | `date(x, 'weekday 0', '-6 days')` |
+| `daysBetween(a, b)` | `(EXTRACT(EPOCH FROM b) - EXTRACT(EPOCH FROM a)) / 86400` | `TIMESTAMPDIFF(SECOND, a, b) / 86400e0` | `(strftime('%s', b) - strftime('%s', a)) / 86400.0` |
+| `round(x, n)` | `ROUND(CAST(x AS numeric), n)` | `ROUND(x, n)` | `ROUND(x, n)` |
+| `agg.filter(c)` | `AGG(x) FILTER (WHERE c)` | `AGG(CASE WHEN c THEN x END)`, `COUNT(*)` as `COUNT(CASE WHEN c THEN 1 END)` | as Postgres (3.30+) |
+
+`daysBetween` counts whole seconds everywhere, so the same rows give the same
+days on each database: SQLite's `julianday` would carry float error. On
+Postgres, wrap a text value in `date()` before `daysBetween` or `weekStart`, so
+it has a type.
 
 MySQL has no conflict target: `ON DUPLICATE KEY` applies to every unique key,
 so `onConflict(columns)` is ignored there.

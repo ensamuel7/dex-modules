@@ -197,12 +197,19 @@ fn shapes(): void {
     check(sel(paged, MY), "SELECT * FROM `t` LIMIT 18446744073709551615 OFFSET ?")
     check(sel(paged, LITE), "SELECT * FROM \"t\" LIMIT -1 OFFSET ?")
 
-    let job: q.Select = q.from("jobs").where(q.col("state").eq(q.text("ready"))).limit(1).forUpdate().skipLocked()
+    let job: q.Select = q.from("jobs")
+        .where(q.col("state").eq(q.text("ready")))
+        .limit(1)
+        .forUpdate()
+        .skipLocked()
     check(sel(job, PG), "SELECT * FROM \"jobs\" WHERE \"state\" = $1 LIMIT $2 FOR UPDATE SKIP LOCKED")
     check(sel(job, LITE), "error: SQLite has no row locks: FOR UPDATE SKIP LOCKED")
     check(sel(q.from("jobs").skipLocked(), PG), "error: skipLocked and noWait follow forUpdate or forShare")
 
-    let both: q.Select = q.from("a").columns(["id"]).union(q.from("b").columns(["id"])).orderBy("id")
+    let both: q.Select = q.from("a")
+        .columns(["id"])
+        .union(q.from("b").columns(["id"]))
+        .orderBy("id")
     check(sel(both, PG), "SELECT \"id\" FROM \"a\" UNION SELECT \"id\" FROM \"b\" ORDER BY \"id\"")
     check(
         sel(q.from("a").unionAll(q.from("b").limit(1)), PG),
@@ -220,7 +227,10 @@ fn shapes(): void {
         "WITH RECURSIVE \"tree\" AS (SELECT * FROM \"nodes\") SELECT * FROM \"tree\""
     )
 
-    let page: q.Select = q.from("users").where(q.col("active").eq(q.boolean(true))).orderBy("id").limit(10)
+    let page: q.Select = q.from("users")
+        .where(q.col("active").eq(q.boolean(true)))
+        .orderBy("id")
+        .limit(10)
     check(
         sel(page.count(), PG),
         "SELECT COUNT(*) FROM (SELECT * FROM \"users\" WHERE \"active\" = TRUE) AS \"counted\""
@@ -228,7 +238,9 @@ fn shapes(): void {
 }
 
 fn subqueries(): void {
-    let big: q.Select = q.from("orders").columns(["user_id"]).where(q.col("total").gt(q.integer(100)))
+    let big: q.Select = q.from("orders")
+        .columns(["user_id"])
+        .where(q.col("total").gt(q.integer(100)))
     check(
         sel(q.from("users").where(q.col("age").gt(q.integer(1))).where(q.col("id").inSelect(big)), PG),
         "SELECT * FROM \"users\" WHERE \"age\" > $1 AND \"id\" IN (SELECT \"user_id\" FROM \"orders\" WHERE \"total\" > $2)"
@@ -323,18 +335,27 @@ fn params(): void {
     try {
         let pg: q.Query = tpl.build(PG)
         assert(pg.hasParams())
-        let args: q.Value[] = pg.bind().setInt("id", 7).setText("org", "acme").args()
+        let args: q.Value[] = pg.bind()
+            .setInt("id", 7)
+            .setText("org", "acme")
+            .args()
         assert(args.len() == 3)
         assert(intAt(args, 0) == 7)
         assert(textAt(args, 1) == "acme")
         assert(intAt(args, 2) == 21)
         // The query is untouched by binding, so it can be bound again.
-        let again: q.Value[] = pg.bind().setInt("id", 8).setText("org", "beta").args()
+        let again: q.Value[] = pg.bind()
+            .setInt("id", 8)
+            .setText("org", "beta")
+            .args()
         assert(intAt(again, 0) == 8)
         assert(intAt(pg.args, 0) == -1)
 
         let lite: q.Query = tpl.build(LITE)
-        let largs: q.Value[] = lite.bind().setLong("id", 9).setText("org", "x").args()
+        let largs: q.Value[] = lite.bind()
+            .setLong("id", 9)
+            .setText("org", "x")
+            .args()
         assert(largs.len() == 4)
         assert(intAt(largs, 0) == 9)
         assert(intAt(largs, 2) == 9)
@@ -347,7 +368,9 @@ fn params(): void {
     let missing: string = ""
     try {
         let pg: q.Query = tpl.build(PG)
-        pg.bind().setInt("id", 1).args()
+        pg.bind()
+            .setInt("id", 1)
+            .args()
     } catch (e: q.QueryError) {
         missing = e.message
     }
@@ -357,14 +380,21 @@ fn params(): void {
     let unknown: string = ""
     try {
         let pg: q.Query = tpl.build(PG)
-        pg.bind().setInt("id", 1).setText("org", "a").setInt("nope", 2).args()
+        pg.bind()
+            .setInt("id", 1)
+            .setText("org", "a")
+            .setInt("nope", 2)
+            .args()
     } catch (e: q.QueryError) {
         unknown = e.message
     }
 
     check(unknown, "the query has no parameter named 'nope'")
 
-    let paged: q.Select = q.from("posts").orderBy("id").limitExpr(q.param("n")).offsetExpr(q.param("skip"))
+    let paged: q.Select = q.from("posts")
+        .orderBy("id")
+        .limitExpr(q.param("n"))
+        .offsetExpr(q.param("skip"))
     check(sel(paged, PG), "SELECT * FROM \"posts\" ORDER BY \"id\" LIMIT $1 OFFSET $2")
 }
 
@@ -552,7 +582,10 @@ fn bulkOnWorker(): void {
 fn laterals(): void {
     let req: q.Expr =
         q.call("unnest", [q.param("ids").cast("int4[]"), q.param("keys").cast("text[]")]).aliasColumns("r", ["i", "k"])
-    let page: q.Select = q.from("articles a").columns(["a.id"]).where(q.col("a.slug").eq(q.col("r.k"))).limit(1)
+    let page: q.Select = q.from("articles a")
+        .columns(["a.id"])
+        .where(q.col("a.slug").eq(q.col("r.k")))
+        .limit(1)
     let batch: q.Select = q.select([q.col("r.i"), q.col("x.*")])
         .fromExpr(req)
         .crossJoinLateral(q.sub(page).alias("x"))
@@ -634,6 +667,79 @@ fn returningExprs(): void {
     )
 }
 
+fn portable(): void {
+    let day: q.Select = q.select([q.date(q.col("t.done_at"))]).from("tasks t")
+    check(sel(day, PG), "SELECT CAST(\"t\".\"done_at\" AS date) FROM \"tasks\" AS \"t\"")
+    check(sel(day, LITE), "SELECT date(\"t\".\"done_at\") FROM \"tasks\" AS \"t\"")
+    check(sel(day, MY), "SELECT DATE(`t`.`done_at`) FROM `tasks` AS `t`")
+
+    let inRange: q.Select =
+        q.from("t").where(q.date(q.col("at")).between(q.date(q.text("2026-11-01")), q.date(q.text("2026-11-30"))))
+    check(
+        sel(inRange, PG),
+        "SELECT * FROM \"t\" WHERE CAST(\"at\" AS date) BETWEEN CAST($1 AS date) AND CAST($2 AS date)"
+    )
+    check(sel(inRange, LITE), "SELECT * FROM \"t\" WHERE date(\"at\") BETWEEN date(?) AND date(?)")
+
+    let week: q.Select = q.select([q.weekStart(q.col("at"))]).from("t")
+    check(sel(week, PG), "SELECT CAST(date_trunc('week', CAST(\"at\" AS timestamp)) AS date) FROM \"t\"")
+    check(sel(week, LITE), "SELECT date(\"at\", 'weekday 0', '-6 days') FROM \"t\"")
+    check(sel(week, MY), "SELECT DATE_SUB(DATE(`at`), INTERVAL WEEKDAY(`at`) DAY) FROM `t`")
+    try {
+        let weekOf: q.Query = q.select([q.weekStart(q.text("2026-12-02"))]).build(MY)
+        check(weekOf.sql, "SELECT DATE_SUB(DATE(?), INTERVAL WEEKDAY(?) DAY)")
+        assert(weekOf.args.len() == 2)
+    } catch (e: q.QueryError) {
+        check("error: " + e.message, "no error")
+    }
+
+    let days: q.Expr = q.daysBetween(q.col("created_at"), q.col("done_at"))
+    check(
+        sel(q.select([days]).from("t"), PG),
+        "SELECT (EXTRACT(EPOCH FROM \"done_at\") - EXTRACT(EPOCH FROM \"created_at\")) / 86400 FROM \"t\""
+    )
+    check(
+        sel(q.select([days]).from("t"), LITE),
+        "SELECT (strftime('%s', \"done_at\") - strftime('%s', \"created_at\")) / 86400.0 FROM \"t\""
+    )
+    check(
+        sel(q.select([days]).from("t"), MY),
+        "SELECT TIMESTAMPDIFF(SECOND, `created_at`, `done_at`) / 86400e0 FROM `t`"
+    )
+    check(
+        sel(q.from("t").where(days.gt(q.integer(3))), LITE),
+        "SELECT * FROM \"t\" WHERE ((strftime('%s', \"done_at\") - strftime('%s', \"created_at\")) / 86400.0) > ?"
+    )
+
+    let rounded: q.Select = q.select([q.round(q.avg(q.col("x")), 2)]).from("t")
+    check(sel(rounded, PG), "SELECT ROUND(CAST(AVG(\"x\") AS numeric), 2) FROM \"t\"")
+    check(sel(rounded, LITE), "SELECT ROUND(AVG(\"x\"), 2) FROM \"t\"")
+    check(sel(rounded, MY), "SELECT ROUND(AVG(`x`), 2) FROM `t`")
+
+    let open: q.Expr = q.col("done_at").isNull()
+    let counts: q.Select = q.select([
+        q.countAll().filter(open).alias("open"),
+        q.coalesce([q.sum(q.col("points")).filter(open), q.raw("0")]).alias("points"),
+        q.countDistinct(q.col("owner")).filter(open).alias("owners")
+    ]).from("t")
+    check(
+        sel(counts, PG),
+        "SELECT COUNT(*) FILTER (WHERE \"done_at\" IS NULL) AS \"open\", COALESCE(SUM(\"points\") FILTER (WHERE \"done_at\" IS NULL), 0) AS \"points\", COUNT(DISTINCT \"owner\") FILTER (WHERE \"done_at\" IS NULL) AS \"owners\" FROM \"t\""
+    )
+    check(
+        sel(counts, LITE),
+        "SELECT COUNT(*) FILTER (WHERE \"done_at\" IS NULL) AS \"open\", COALESCE(SUM(\"points\") FILTER (WHERE \"done_at\" IS NULL), 0) AS \"points\", COUNT(DISTINCT \"owner\") FILTER (WHERE \"done_at\" IS NULL) AS \"owners\" FROM \"t\""
+    )
+    check(
+        sel(counts, MY),
+        "SELECT COUNT(CASE WHEN `done_at` IS NULL THEN 1 END) AS `open`, COALESCE(SUM(CASE WHEN `done_at` IS NULL THEN `points` END), 0) AS `points`, COUNT(DISTINCT CASE WHEN `done_at` IS NULL THEN `owner` END) AS `owners` FROM `t`"
+    )
+    check(
+        sel(q.select([q.col("x").filter(open)]).from("t"), PG),
+        "error: filter() follows an aggregate, such as countAll() or sum(x)"
+    )
+}
+
 fn main(): void {
     selects()
     conditions()
@@ -642,6 +748,7 @@ fn main(): void {
     laterals()
     returningExprs()
     expressions()
+    portable()
     quoting()
     params()
     projection()

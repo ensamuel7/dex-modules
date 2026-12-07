@@ -1,0 +1,476 @@
+// mcp's tests. The dispatch group needs nothing; the rest talk to
+// testdata/server.dx, which test.sh starts over HTTP (with a token) and as a
+// server of the handshake era, and which the stdio group starts itself.
+// MCP_ONLY=<group> runs one group.
+//
+//     ./test.sh
+import "fmt"
+import "http"
+import "json"
+import "os"
+import "time"
+import "github.com/ensamuel7/dex-modules/mcp"
+
+let base: string = "http://127.0.0.1:5691/mcp"
+let legacyUrl: string = "http://127.0.0.1:5692/mcp"
+let token: string = "secret-token"
+
+const META: string =
+    "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+fn main(): void {
+    if (!os.env("MCP_URL").isEmpty()) {
+        base = os.env("MCP_URL")
+    }
+
+    if (!os.env("MCP_LEGACY_URL").isEmpty()) {
+        legacyUrl = os.env("MCP_LEGACY_URL")
+    }
+
+    let only: string = os.env("MCP_ONLY")
+    let groups: string[] = ["dispatch", "validation", "http", "headers", "stdio", "legacy"]
+    foreach (groups as g) {
+        if (!only.isEmpty() && only != g) {
+            continue
+        }
+
+        let started: long = time.now()
+        try {
+            group(g)
+        } catch (e: Exception) {
+            fmt.println("FAIL ${g}: ${e.message}")
+            os.exit(1)
+        }
+
+        fmt.println("ok   ${g} (${time.now() - started} ms)")
+    }
+}
+
+fn group(g: string): void throws mcp.McpError {
+    if (g == "dispatch") {
+        dispatching()
+    } else if (g == "validation") {
+        validation()
+    } else if (g == "http") {
+        overHttp()
+    } else if (g == "headers") {
+        headerChecks()
+    } else if (g == "stdio") {
+        overStdio()
+    } else if (g == "legacy") {
+        legacyServer()
+    }
+}
+
+fn testServer(): mcp.Server {
+    let weather: json.Value =
+        jv(
+            "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"],\"additionalProperties\":false}"
+        )
+    let empty: json.Value = jv("{\"type\":\"object\"}")
+    return mcp.server("unit", "0.0.1").tool("get_weather", "Weather", weather, fn(c: mcp.Call): mcp.ToolResult {
+        return mcp.text("Sunny in " + c.arg("city").asString())
+    }).tool("boom", "Throws", empty, fn(c: mcp.Call): mcp.ToolResult {
+        throw mcp.McpError("kaboom", 1)
+    }).tool("multi", "Two blocks", empty, fn(c: mcp.Call): mcp.ToolResult {
+        return mcp.text("one")
+            .and(mcp.link("file:///a", "a", "text/plain"))
+            .and(mcp.structured(jv("{\"n\":1}")))
+    }).tool("t3", "", empty, fn(c: mcp.Call): mcp.ToolResult {
+        return mcp.text("3")
+    }).resource("file:///r.txt", "r", "text/plain", fn(uri: string): string {
+        return "contents of " + uri
+    }).prompt("greet", "Greet", jv("[{\"name\":\"who\",\"required\":true}]"), fn(a: json.Value): string {
+        return "Say hello to " + a["who"].asString()
+    }).pageSize(2).caching(5000, "private")
+}
+
+// The dispatcher on its own, as the stdio transport drives it.
+fn dispatching(): void {
+    let s: mcp.Server = testServer()
+
+    // Modern requests: resultType, server identity, cache hints on lists.
+    let d: json.Value = jv(s.handle(req(1, "server/discover", "")))
+    assert(d["result"]["supportedVersions"][0].asString() == "2026-07-28")
+    assert(d["result"]["capabilities"].has("tools") && d["result"]["capabilities"].has("prompts"))
+    assert(d["result"]["resultType"].asString() == "complete")
+    assert(d["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"].asString() == "unit")
+    assert(d["result"]["ttlMs"].asInt() == 5000 && d["result"]["cacheScope"].asString() == "private")
+
+    // Paging: two tools a page, the cursor opaque.
+    let p1: json.Value = jv(s.handle(req(2, "tools/list", "")))
+    assert(p1["result"]["tools"].len() == 2 && p1["result"]["tools"][0]["name"].asString() == "get_weather")
+    let cursor: string = p1["result"]["nextCursor"].asString()
+    assert(!cursor.isEmpty())
+    let p2: json.Value = jv(s.handle(req(3, "tools/list", "\"cursor\":" + json.encode(cursor))))
+    assert(p2["result"]["tools"].len() == 2 && p2["result"]["tools"][1]["name"].asString() == "t3")
+    assert(!p2["result"].has("nextCursor"))
+    let bad: json.Value = jv(s.handle(req(4, "tools/list", "\"cursor\":\"nonsense\"")))
+    assert(bad["error"]["code"].asInt() == mcp.INVALID_PARAMS)
+
+    // Calls.
+    let ok: json.Value = jv(s.handle(call(5, "get_weather", "{\"city\":\"Accra\"}")))
+    assert(ok["result"]["content"][0]["text"].asString() == "Sunny in Accra" && !ok["result"]["isError"].asBool())
+    assert(!ok["result"].has("ttlMs"))
+    let thrown: json.Value = jv(s.handle(call(6, "boom", "{}")))
+    assert(thrown["result"]["isError"].asBool() && thrown["result"]["content"][0]["text"].asString() == "kaboom")
+    let unknown: json.Value = jv(s.handle(call(7, "nope", "{}")))
+    assert(unknown["error"]["code"].asInt() == mcp.INVALID_PARAMS)
+    let multi: json.Value = jv(s.handle(call(8, "multi", "{}")))
+    assert(multi["result"]["content"].len() == 3 && multi["result"]["content"][1]["type"].asString() == "resource_link")
+    assert(multi["result"]["structuredContent"]["n"].asInt() == 1)
+
+    // Resources and prompts.
+    let read: json.Value = jv(s.handle(req(9, "resources/read", "\"uri\":\"file:///r.txt\"")))
+    assert(read["result"]["contents"][0]["text"].asString() == "contents of file:///r.txt")
+    assert(read["result"]["ttlMs"].asInt() == 5000)
+    let missing: json.Value = jv(s.handle(req(10, "resources/read", "\"uri\":\"file:///none\"")))
+    assert(
+        missing["error"]["code"].asInt() == mcp.INVALID_PARAMS &&
+        missing["error"]["data"]["uri"].asString() == "file:///none"
+    )
+    let templates: json.Value = jv(s.handle(req(11, "resources/templates/list", "")))
+    assert(templates["result"]["resourceTemplates"].len() == 0)
+    let prompt: json.Value = jv(s.handle(req(12, "prompts/get", "\"name\":\"greet\",\"arguments\":{\"who\":\"Ama\"}")))
+    assert(prompt["result"]["messages"][0]["content"]["text"].asString() == "Say hello to Ama")
+    let noArg: json.Value = jv(s.handle(req(13, "prompts/get", "\"name\":\"greet\"")))
+    assert(noArg["error"]["code"].asInt() == mcp.INVALID_PARAMS)
+
+    // Protocol errors.
+    let v: json.Value =
+        jv(
+            s.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+            )
+        )
+    assert(
+        v["error"]["code"].asInt() == mcp.UNSUPPORTED_VERSION &&
+        v["error"]["data"]["requested"].asString() == "2099-01-01"
+    )
+    assert(v["error"]["data"]["supported"][0].asString() == "2026-07-28")
+    let noCaps: json.Value =
+        jv(
+            s.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}"
+            )
+        )
+    assert(noCaps["error"]["code"].asInt() == mcp.INVALID_PARAMS)
+    assert(jv(s.handle("{not json"))["error"]["code"].asInt() == mcp.PARSE_ERROR)
+    assert(jv(s.handle("[1,2]"))["error"]["code"].asInt() == mcp.INVALID_REQUEST)
+    assert(
+        jv(s.handle("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"x\"}"))["error"]["code"].asInt() == mcp.INVALID_REQUEST
+    )
+    assert(jv(s.handle(req(22, "sampling/createMessage", "")))["error"]["code"].asInt() == mcp.METHOD_NOT_FOUND)
+    assert(s.handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}") == "")
+    let discoverLegacy: json.Value = jv(s.handle("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"server/discover\"}"))
+    assert(discoverLegacy["error"]["code"].asInt() == mcp.INVALID_PARAMS)
+
+    // A server without prompts does not answer prompts/list.
+    let bare: mcp.Server = mcp.server("bare", "1")
+    assert(jv(bare.handle(req(24, "prompts/list", "")))["error"]["code"].asInt() == mcp.METHOD_NOT_FOUND)
+    assert(jv(bare.handle(req(25, "server/discover", "")))["result"]["capabilities"].keys().len() == 0)
+
+    // The handshake era: initialize, ping, and requests without _meta.
+    let init: json.Value =
+        jv(
+            s.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}"
+            )
+        )
+    assert(init["id"].asString() == "a" && init["result"]["protocolVersion"].asString() == "2025-03-26")
+    let newer: json.Value =
+        jv(
+            s.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2030-01-01\",\"capabilities\":{}}}"
+            )
+        )
+    assert(newer["result"]["protocolVersion"].asString() == "2025-11-25")
+    assert(jv(s.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"))["result"].keys().len() == 0)
+    let old: json.Value =
+        jv(
+            s.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Kumasi\"}}}"
+            )
+        )
+    assert(old["result"]["content"][0]["text"].asString() == "Sunny in Kumasi" && !old["result"].has("resultType"))
+}
+
+// Arguments checked against the tool's schema, failures reported as tool errors.
+fn validation(): void {
+    let s: mcp.Server = testServer()
+    let missing: json.Value = jv(s.handle(call(1, "get_weather", "{}")))
+    assert(missing["result"]["isError"].asBool())
+    assert(missing["result"]["content"][0]["text"].asString().contains("missing required argument 'city'"))
+    let wrong: json.Value = jv(s.handle(call(2, "get_weather", "{\"city\":7}")))
+    assert(wrong["result"]["isError"].asBool() && wrong["result"]["content"][0]["text"].asString().contains("'city'"))
+    let extra: json.Value = jv(s.handle(call(3, "get_weather", "{\"city\":\"x\",\"color\":\"red\"}")))
+    assert(extra["result"]["content"][0]["text"].asString().contains("unexpected argument 'color'"))
+    let fraction: json.Value = jv(s.handle(call(4, "get_weather", "{\"city\":\"x\",\"days\":1.5}")))
+    assert(fraction["result"]["isError"].asBool())
+    let whole: json.Value = jv(s.handle(call(5, "get_weather", "{\"city\":\"x\",\"days\":3}")))
+    assert(!whole["result"]["isError"].asBool())
+    let notObject: json.Value = jv(s.handle(call(6, "get_weather", "[1]")))
+    assert(notObject["error"]["code"].asInt() == mcp.INVALID_PARAMS)
+
+    // Header values: plain ASCII as it is, anything else base64.
+    assert(mcp.encodeHeader("us-west1") == "us-west1")
+    assert(mcp.encodeHeader("Grüße") == "=?base64?R3LDvMOfZQ==?=")
+    assert(mcp.encodeHeader(" padded") != " padded")
+    assert(mcp.decodeHeader(mcp.encodeHeader("Grüße")) == "Grüße")
+    assert(
+        mcp.headerAnnotationProblem(jv("{\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"A\"}}}")) == ""
+    )
+    assert(
+        !mcp.headerAnnotationProblem(
+            jv("{\"properties\":{\"a\":{\"type\":\"number\",\"x-mcp-header\":\"A\"}}}")
+        ).isEmpty()
+    )
+    assert(
+        !mcp.headerAnnotationProblem(
+            jv("{\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"A B\"}}}")
+        ).isEmpty()
+    )
+    assert(
+        !mcp.headerAnnotationProblem(
+            jv(
+                "{\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"X\"},\"b\":{\"type\":\"string\",\"x-mcp-header\":\"x\"}}}"
+            )
+        ).isEmpty()
+    )
+}
+
+// The client against testdata/server.dx over Streamable HTTP.
+fn overHttp(): void throws mcp.McpError {
+    let c: mcp.Client = mcp.connectHttp(base, http.header("", "authorization", "Bearer " + token))
+    assert(!c.isLegacy() && c.protocolVersion() == "2026-07-28")
+    assert(c.serverName == "test-server" && c.serverVersion == "1.2.3")
+    assert(c.instructions == "Use get_weather for weather.")
+    assert(c.hasTools() && c.hasResources() && c.hasPrompts())
+
+    // Every page, followed.
+    let tools: mcp.ToolInfo[] = c.listTools()
+    assert(tools.len() == 6 && tools[0].title == "Get weather" && tools[0].annotations["readOnlyHint"].asBool())
+    assert(tools[2].outputSchema["type"].asString() == "object")
+
+    let r: mcp.CallResult = c.callTool("get_weather", jv("{\"city\":\"Tamale\"}"))
+    assert(r.text == "Sunny in Tamale" && !r.isError)
+    let f: mcp.CallResult = c.callTool("get_weather", jv("{\"city\":\"Atlantis\"}"))
+    assert(f.isError && f.text == "Unknown city: Atlantis")
+    let s: mcp.CallResult = c.callTool("stats", jv("{}"))
+    assert(s.structured["count"].asInt() == 3 && s.structured["version"].asString() == "2026-07-28")
+    let b: mcp.CallResult = c.callTool("boom", jv("{}"))
+    assert(b.isError && b.text == "kaboom from boom")
+
+    // x-mcp-header: the client mirrors region into Mcp-Param-Region, even when
+    // it is not plain ASCII.
+    assert(c.callTool("search", jv("{\"region\":\"eu-west\",\"query\":\"q\"}")).text == "eu-west:q")
+    assert(c.callTool("search", jv("{\"region\":\"Zürich\",\"query\":\"q\"}")).text == "Zürich:q")
+
+    // Names that need base64 in Mcp-Name still route.
+    let unknown: string = expectCode(fn(): void {
+        c.callTool("ünknown", jv("{}"))
+    }, mcp.INVALID_PARAMS)
+    assert(unknown.contains("ünknown"))
+
+    let resources: mcp.ResourceInfo[] = c.listResources()
+    assert(resources.len() == 2 && resources[1].mimeType == "text/markdown")
+    assert(c.readText("file:///readme.txt") == "Read me: file:///readme.txt")
+    expectCode(fn(): void {
+        c.readResource("file:///missing")
+    }, mcp.INVALID_PARAMS)
+
+    let prompts: mcp.PromptInfo[] = c.listPrompts()
+    assert(prompts.len() == 1 && prompts[0].arguments[0]["name"].asString() == "topic")
+    let messages: json.Value = c.getPrompt("write", jv("{\"topic\":\"rain\"}"))
+    assert(messages[0]["content"]["text"].asString() == "Write a haiku about rain")
+
+    // A timeout.
+    let quick: mcp.Client = c.withTimeout(300)
+    expectCode(fn(): void {
+        quick.callTool("slow", jv("{\"ms\":2000}"))
+    }, mcp.TRANSPORT)
+
+    // No token, no service.
+    expectCode(fn(): void {
+        mcp.connectHttp(base)
+    }, 401)
+
+    // Nothing listening.
+    expectCode(fn(): void {
+        mcp.connectHttp("http://127.0.0.1:1/mcp")
+    }, mcp.TRANSPORT)
+}
+
+// What the HTTP transport checks before the dispatcher sees a request.
+fn headerChecks(): void {
+    let discover: string = req(1, "server/discover", "")
+    let h: string = auth("server/discover")
+    assert(post(discover, h).statusCode == 200)
+
+    // The version header must be there and agree with the body.
+    let noVersion: http.HttpResponse = post(discover, http.header(authOnly(), "mcp-method", "server/discover"))
+    assert(noVersion.statusCode == 400 && jv(noVersion.body)["error"]["code"].asInt() == mcp.HEADER_MISMATCH)
+    let otherVersion: http.HttpResponse = post(
+        discover,
+        http.header(http.header(authOnly(), "mcp-method", "server/discover"), "mcp-protocol-version", "2025-11-25")
+    )
+    assert(otherVersion.statusCode == 400 && jv(otherVersion.body)["error"]["code"].asInt() == mcp.HEADER_MISMATCH)
+
+    // Mcp-Method and Mcp-Name.
+    let wrongMethod: http.HttpResponse = post(discover, auth("tools/list"))
+    assert(wrongMethod.statusCode == 400 && jv(wrongMethod.body)["error"]["message"].asString().contains("Mcp-Method"))
+    let weather: string = call(2, "get_weather", "{\"city\":\"Ho\"}")
+    let noName: http.HttpResponse = post(weather, auth("tools/call"))
+    assert(noName.statusCode == 400 && jv(noName.body)["error"]["message"].asString().contains("Mcp-Name"))
+    assert(post(weather, http.header(auth("tools/call"), "mcp-name", "get_weather")).statusCode == 200)
+    assert(post(weather, http.header(auth("tools/call"), "mcp-name", "search")).statusCode == 400)
+    assert(post(weather, http.header(auth("tools/call"), "mcp-name", "=?base64?Z2V0X3dlYXRoZXI=?=")).statusCode == 200)
+
+    // Mcp-Param-Region must mirror the region argument.
+    let search: string = call(3, "search", "{\"region\":\"us\",\"query\":\"q\"}")
+    let named: string = http.header(auth("tools/call"), "mcp-name", "search")
+    let noParam: http.HttpResponse = post(search, named)
+    assert(noParam.statusCode == 400 && jv(noParam.body)["error"]["code"].asInt() == mcp.HEADER_MISMATCH)
+    assert(post(search, http.header(named, "mcp-param-region", "eu")).statusCode == 400)
+    assert(post(search, http.header(named, "mcp-param-region", "us")).statusCode == 200)
+
+    // Unknown method: 404. Unsupported version: 400 with the list.
+    let unknown: http.HttpResponse = post(req(4, "nothing/here", ""), auth("nothing/here"))
+    assert(unknown.statusCode == 404 && jv(unknown.body)["error"]["code"].asInt() == mcp.METHOD_NOT_FOUND)
+    let future: string =
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    let unsupported: http.HttpResponse = post(future, auth("tools/list"))
+    assert(unsupported.statusCode == 400 && jv(unsupported.body)["error"]["code"].asInt() == mcp.UNSUPPORTED_VERSION)
+
+    // Notifications: 202, no body.
+    let note: http.HttpResponse = post("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", authOnly())
+    assert(note.statusCode == 202 && note.body.isEmpty())
+
+    // Origins: localhost and the allowed one pass, others are refused.
+    assert(post(discover, http.header(h, "origin", "http://localhost:3000")).statusCode == 200)
+    assert(post(discover, http.header(h, "origin", "https://allowed.example")).statusCode == 200)
+    assert(post(discover, http.header(h, "origin", "https://evil.example")).statusCode == 403)
+    assert(post(discover, http.header(h, "origin", "http://localhost.evil.example")).statusCode == 403)
+
+    // Tokens, and the methods that are not POST.
+    let noToken: http.HttpResponse =
+        post(discover, http.header(modernHeaders("server/discover"), "authorization", "Bearer wrong"))
+    assert(noToken.statusCode == 401 && noToken.headers.toLower().contains("www-authenticate: bearer"))
+    assert(http.requestWith("GET", base, "", authOnly(), http.HttpOptions { timeoutMs: 5000 }).statusCode == 405)
+    assert(http.requestWith("DELETE", base, "", authOnly(), http.HttpOptions { timeoutMs: 5000 }).statusCode == 405)
+
+    // The handshake era over HTTP: no _meta, an older version header or none.
+    let old: http.HttpResponse = post(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}",
+        http.header(authOnly(), "mcp-protocol-version", "2025-06-18")
+    )
+    assert(old.statusCode == 200 && jv(old.body)["result"]["tools"].len() == 2)
+    let bogus: http.HttpResponse = post(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}",
+        http.header(authOnly(), "mcp-protocol-version", "1999-01-01")
+    )
+    assert(bogus.statusCode == 400)
+}
+
+// The client starting testdata/server.dx and talking over its stdin and stdout.
+fn overStdio(): void throws mcp.McpError {
+    let c: mcp.Client = mcp.connectStdio(["testdata/build/server", "--stdio"], "-")
+    assert(!c.isLegacy() && c.serverName == "test-server")
+    assert(c.listTools().len() == 6)
+    assert(c.callTool("get_weather", jv("{\"city\":\"Cape Coast\"}")).text == "Sunny in Cape Coast")
+    assert(c.callTool("search", jv("{\"region\":\"eu\",\"query\":\"q\"}")).text == "eu:q")
+    assert(c.readText("file:///notes.md") == "# Notes")
+    assert(
+        c.getPrompt("write", jv("{\"topic\":\"sea\"}"))[0]["content"]["text"].asString() == "Write a haiku about sea"
+    )
+
+    // A reply that does not come in time; the next request still pairs up.
+    let quick: mcp.Client = c.withTimeout(200)
+    expectCode(fn(): void {
+        quick.callTool("slow", jv("{\"ms\":600}"))
+    }, mcp.TIMEOUT)
+    time.sleep(700)
+    assert(c.callTool("echo", jv("{\"text\":\"after\"}")).text == "after")
+
+    assert(c.close() == 0)
+    expectCode(fn(): void {
+        c.callTool("echo", jv("{\"text\":\"x\"}"))
+    }, mcp.TRANSPORT)
+
+    expectCode(fn(): void {
+        mcp.connectStdio(["/no/such/program"], "-")
+    }, mcp.TRANSPORT)
+
+    // A program that is not an MCP server: it exits at once.
+    expectCode(fn(): void {
+        mcp.connectStdio(["true"], "-")
+    }, mcp.TRANSPORT)
+}
+
+// A server of the handshake era: the client falls back to initialize and keeps
+// its session.
+fn legacyServer(): void throws mcp.McpError {
+    let c: mcp.Client = mcp.connectHttp(legacyUrl)
+    assert(c.isLegacy() && c.protocolVersion() == "2025-06-18" && c.serverName == "old")
+    assert(c.hasTools() && !c.hasPrompts())
+    let tools: mcp.ToolInfo[] = c.listTools()
+    assert(tools.len() == 1 && tools[0].name == "old_tool")
+    let r: mcp.CallResult = c.callTool("old_tool", jv("{}"))
+    assert(r.text == "old answer")
+}
+
+// Helpers.
+
+fn req(id: int, method: string, params: string): string {
+    let p: string = META
+    if (!params.isEmpty()) {
+        p = params + "," + META
+    }
+
+    return "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":" + json.encode(method) + ",\"params\":{" + p + "}}"
+}
+
+fn call(id: int, name: string, args: string): string {
+    return req(id, "tools/call", "\"name\":" + json.encode(name) + ",\"arguments\":" + args)
+}
+
+fn authOnly(): string {
+    return http.header(http.header("", "content-type", "application/json"), "authorization", "Bearer " + token)
+}
+
+fn modernHeaders(method: string): string {
+    let h: string = http.header("", "content-type", "application/json")
+    h = http.header(h, "mcp-protocol-version", "2026-07-28")
+    return http.header(h, "mcp-method", method)
+}
+
+fn auth(method: string): string {
+    return http.header(modernHeaders(method), "authorization", "Bearer " + token)
+}
+
+fn post(body: string, headers: string): http.HttpResponse {
+    return http.requestWith("POST", base, body, headers, http.HttpOptions { timeoutMs: 5000 })
+}
+
+// Run f, which must throw McpError with this code; returns the message.
+fn expectCode(f: fn(): void, code: int): string {
+    try {
+        f()
+    } catch (e: mcp.McpError) {
+        if (e.code != code) {
+            fmt.println("expected code ${code}, got ${e.code}: ${e.message}")
+            assert(false)
+        }
+
+        return e.message
+    }
+
+    fmt.println("expected code ${code}, nothing was thrown")
+    assert(false)
+    return ""
+}
+
+fn jv(text: string): json.Value {
+    let v: json.Value = json.decode(text)
+    return v
+}

@@ -16,6 +16,8 @@ released without a new compiler.
 | `dexqu/` | `github.com/ensamuel7/dex-modules/dexqu` | nothing: a SQL query builder in pure Dex | |
 | `dexdns/` | `github.com/ensamuel7/dex-modules/dexdns` | nothing: DNS records at Cloudflare, Hetzner or PowerDNS, in pure Dex | |
 | `livething/` | `github.com/ensamuel7/dex-modules/livething` | nothing: a [LiveThing](https://livething.dev) server for `@livething/client`, in pure Dex | |
+| `llm/` | `github.com/ensamuel7/dex-modules/llm` | nothing: Anthropic and OpenAI-compatible models (OpenAI, Ollama, vLLM…), with streaming and tool use, in pure Dex | |
+| `mcp/` | `github.com/ensamuel7/dex-modules/mcp` | nothing: Model Context Protocol servers and clients over stdio and Streamable HTTP; a small C header starts stdio servers | |
 | `example/` | `github.com/ensamuel7/dex-modules/example` | uses both | |
 
 The C wrappers find their library through `pkg-config`, so `pkg-config` has to be
@@ -88,6 +90,8 @@ cd dexqu   && dex run dexqu_test.dx && dex run sqldb_test.dx
 cd kafka   && dex run kafka_test.dx
 cd rabbitmq && ./test.sh          # starts a RabbitMQ 4 in Docker
 cd livething && ./test.sh         # needs node; drives it with @livething/client
+cd llm      && ./test.sh         # against a mock it starts; ./test.sh live for real models
+cd mcp      && ./test.sh         # its test server over HTTP, stdio and the handshake era
 cd example && dex run main.dx
 ```
 

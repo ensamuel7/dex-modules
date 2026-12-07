@@ -1,0 +1,151 @@
+// An MCP server for mcp_test.dx: the same tools, resources and prompts over
+// Streamable HTTP or stdio, or a server of the handshake era only.
+//
+//     ./build/server 5691            Streamable HTTP on 127.0.0.1:5691
+//     ./build/server --stdio         stdin and stdout
+//     ./build/server --legacy 5692   only initialize, as servers before 2026-07-28
+import "http"
+import "json"
+import "os"
+import "str"
+import "time"
+import "github.com/ensamuel7/dex-modules/mcp"
+
+fn main(): void {
+    let args: string[] = os.args()
+    let mode: string = ""
+    if (args.len() > 0) {
+        mode = args[0]
+    }
+
+    if (mode == "--stdio") {
+        build().serveStdio()
+        return
+    }
+
+    if (mode == "--legacy") {
+        legacy(str.toInt(args[1]))
+        return
+    }
+
+    let port: int = 5691
+    if (!mode.isEmpty()) {
+        port = str.toInt(mode)
+    }
+
+    build()
+        .allowOrigin("https://allowed.example")
+        .requireToken(os.env("MCP_TOKEN"))
+        .serveHttp(port)
+}
+
+fn build(): mcp.Server {
+    let weather: json.Value =
+        jv(
+            "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"],\"additionalProperties\":false}"
+        )
+    let region: json.Value =
+        jv(
+            "{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"},\"query\":{\"type\":\"string\"}},\"required\":[\"region\",\"query\"]}"
+        )
+    let slow: json.Value = jv("{\"type\":\"object\",\"properties\":{\"ms\":{\"type\":\"integer\"}}}")
+    let empty: json.Value = jv("{\"type\":\"object\"}")
+    let topicArgs: json.Value = jv("[{\"name\":\"topic\",\"description\":\"What to write about\",\"required\":true}]")
+    return mcp.server("test-server", "1.2.3")
+        .withInstructions("Use get_weather for weather.")
+        .tool("get_weather", "Weather for a city", weather, fn(c: mcp.Call): mcp.ToolResult {
+        let city: string = c.arg("city").asString()
+        if (city == "Atlantis") {
+            return mcp.failure("Unknown city: Atlantis")
+        }
+
+        return mcp.text("Sunny in " + city)
+    }).toolTitle(
+        "Get weather"
+    ).toolAnnotations(
+        jv("{\"readOnlyHint\":true}")
+    ).tool("search", "Search one region", region, fn(c: mcp.Call): mcp.ToolResult {
+        return mcp.text(c.arg("region").asString() + ":" + c.arg("query").asString())
+    }).tool("stats", "Numbers as JSON", empty, fn(c: mcp.Call): mcp.ToolResult {
+        let v: json.Value = jv("{\"count\":3,\"version\":\"" + c.version + "\"}")
+        return mcp.structured(v)
+    }).toolOutput(
+        jv("{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"}}}")
+    ).tool("boom", "Always throws", empty, fn(c: mcp.Call): mcp.ToolResult {
+        throw mcp.McpError("kaboom from " + c.name, 1)
+    }).tool("slow", "Sleeps", slow, fn(c: mcp.Call): mcp.ToolResult {
+        time.sleep(c.arg("ms").asInt())
+        return mcp.text("woke")
+    }).tool("echo", "Echo its text", empty, fn(c: mcp.Call): mcp.ToolResult {
+        return mcp.text(c.arg("text").asString())
+    }).resource("file:///readme.txt", "readme", "text/plain", fn(uri: string): string {
+        return "Read me: " + uri
+    }).resource("file:///notes.md", "notes", "text/markdown", fn(uri: string): string {
+        return "# Notes"
+    }).prompt("write", "Write about a topic", topicArgs, fn(a: json.Value): string {
+        return "Write a haiku about " + a["topic"].asString()
+    }).pageSize(2)
+}
+
+// A server from before 2026-07-28: initialize, then a session.
+fn legacy(port: int): void {
+    http.route("POST", "/mcp", fn(req: http.HttpRequest): http.HttpResponse {
+        let msg: json.Value = jv(req.body)
+        let method: string = msg["method"].asString()
+        if (!msg.has("id")) {
+            return http.response(202, "", "application/json")
+        }
+
+        let id: string = json.encode(msg["id"])
+        if (method == "initialize") {
+            let result: string =
+                "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"old\",\"version\":\"0.9\"}}"
+            return http.responseWith(
+                200,
+                "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}",
+                "application/json",
+                "mcp-session-id: sess-42\n"
+            )
+        }
+
+        if (req.headers.get("mcp-session-id") != "sess-42") {
+            return http.response(
+                400,
+                "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32600,\"message\":\"Bad session\"}}",
+                "application/json"
+            )
+        }
+
+        if (method == "tools/list") {
+            let tools: string =
+                "{\"tools\":[{\"name\":\"old_tool\",\"description\":\"d\",\"inputSchema\":{\"type\":\"object\"}}]}"
+            return http.response(
+                200,
+                "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + tools + "}",
+                "application/json"
+            )
+        }
+
+        if (method == "tools/call") {
+            // Streamed back as SSE, a notification first.
+            let body: string =
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n" +
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":" +
+                id +
+                ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"old answer\"}]}}\n\n"
+            return http.response(200, body, "text/event-stream")
+        }
+
+        return http.response(
+            200,
+            "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+            "application/json"
+        )
+    })
+    http.listenOn("127.0.0.1", port)
+}
+
+fn jv(text: string): json.Value {
+    let v: json.Value = json.decode(text)
+    return v
+}

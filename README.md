@@ -23,6 +23,9 @@ released without a new compiler.
 The C wrappers find their library through `pkg-config`, so `pkg-config` has to be
 installed too.
 
+[Emmanuel Sunday Akomaning](https://github.com/duixe) built dexqu and the Redis
+client. Thank you, Sunday.
+
 ## Layout of a library
 
 ```

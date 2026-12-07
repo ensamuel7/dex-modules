@@ -5,6 +5,10 @@ connect with the stock `@livething/client` package and speak LiveThing's
 [wire protocol](https://livething.dev/core/learn/wire-protocol) to it over a
 WebSocket. Pure Dex: `ws` and `json` only.
 
+[LiveThing](https://livething.dev) was created by
+[Gyen Abubakar Sadick](https://github.com/gyenabubakar); this is a server for
+it in Dex. Thank you, Gyen.
+
 ```dex
 import "json"
 import "github.com/ensamuel7/dex-modules/livething"

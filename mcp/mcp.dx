@@ -1,0 +1,2024 @@
+// mcp: Model Context Protocol servers and clients in Dex, over stdio and
+// Streamable HTTP.
+//
+//     let s: mcp.Server = mcp.server("weather", "1.0.0")
+//         .tool("get_weather", "Current weather for a city", schema, fn(c: mcp.Call): mcp.ToolResult {
+//             return mcp.text(lookup(c.arg("city").asString()))
+//         })
+//     s.serveStdio()            // or s.serveHttp(8080)
+//
+// It speaks MCP 2026-07-28, which is stateless: every request carries its own
+// protocol version and client capabilities. The server also answers clients of
+// the earlier, handshake-based revisions (2024-11-05 to 2025-11-25), and the
+// client falls back to them, so either end works with what is deployed today.
+import "crypto"
+import "http"
+import "json"
+import "math"
+import "num"
+import "str"
+
+external module sh {
+    include "mcp_shim.h"
+
+    type PProc closed by "mcp_shim_proc_free"
+
+    fn stdinLine(eof: &int): owned string = "mcp_shim_stdin_line"
+    fn stdoutLine(s: string, n: long): int = "mcp_shim_stdout_line"
+    fn stderrLine(s: string): void = "mcp_shim_stderr_line"
+    fn start(joined: string, errPath: string): PProc? = "mcp_shim_spawn"
+    fn lastError(): string = "mcp_shim_last_error"
+    fn pid(p: PProc): long = "mcp_shim_proc_pid"
+    fn lock(p: PProc): void = "mcp_shim_proc_lock"
+    fn unlock(p: PProc): void = "mcp_shim_proc_unlock"
+    fn write(p: PProc, s: string, n: long): int = "mcp_shim_proc_write"
+    fn readLine(p: PProc, timeoutMs: int, status: &int): owned string = "mcp_shim_proc_read_line"
+    fn stop(p: PProc): int = "mcp_shim_proc_stop"
+}
+
+const LATEST: string = "2026-07-28"
+const LEGACY_LATEST: string = "2025-11-25"
+
+const META_VERSION: string = "io.modelcontextprotocol/protocolVersion"
+const META_CAPS: string = "io.modelcontextprotocol/clientCapabilities"
+const META_CLIENT: string = "io.modelcontextprotocol/clientInfo"
+const META_SERVER: string = "io.modelcontextprotocol/serverInfo"
+
+// JSON-RPC and MCP error codes.
+const PARSE_ERROR: int = -32700
+const INVALID_REQUEST: int = -32600
+const METHOD_NOT_FOUND: int = -32601
+const INVALID_PARAMS: int = -32602
+const INTERNAL_ERROR: int = -32603
+const HEADER_MISMATCH: int = -32020
+const MISSING_CAPABILITY: int = -32021
+const UNSUPPORTED_VERSION: int = -32022
+
+// McpError.code on the client, besides the codes above and an HTTP status.
+const TRANSPORT: int = -1 // could not reach the server, or it went away
+const TIMEOUT: int = -2 // no reply in time
+const PROTOCOL: int = -3 // a reply that is not MCP
+const INPUT_REQUIRED: int = -4 // the server asked for input (elicitation), which this client does not give
+const CLOSED: int = -5 // the client was closed
+
+struct McpError(message: string, code: int) {}
+
+// The protocol versions served, newest first.
+fn modernVersions(): string[] {
+    return [LATEST]
+}
+
+fn legacyVersions(): string[] {
+    return ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+}
+
+// Write a line to stderr: the only place a stdio server may log.
+fn log(message: string): void {
+    sh.stderrLine(message)
+}
+
+// Server side.
+
+// A tool call as the handler sees it.
+struct Call {
+    args: json.Value
+    meta: json.Value
+    name: string
+    version: string // the protocol version the request was made in
+
+    fn arg(key: string): json.Value {
+        return self.args[key]
+    }
+}
+
+// What a tool returns: content blocks, structured content, and whether the call
+// failed. Make one with text, structured, failure, image, link or block, and
+// combine them with and.
+struct ToolResult {
+    content: string[] // the JSON of each content block
+    structured: string // the JSON of structuredContent, "" for none
+    isError: bool
+
+    fn and(other: ToolResult): ToolResult {
+        let content: string[] = self.content[:]
+        foreach (other.content as c) {
+            content.push(c)
+        }
+
+        let s: string = self.structured
+        if (!other.structured.isEmpty()) {
+            s = other.structured
+        }
+
+        return ToolResult { content: content, structured: s, isError: self.isError || other.isError }
+    }
+}
+
+fn text(t: string): ToolResult {
+    let block: json.Value = { type: "text", text: t }
+    return ToolResult { content: [json.encode(block)], structured: "", isError: false }
+}
+
+// A JSON result: structuredContent, plus the same JSON as text for clients that
+// read only text.
+fn structured(value: json.Value): ToolResult {
+    let encoded: string = json.encode(value)
+    let block: json.Value = { type: "text", text: encoded }
+    return ToolResult { content: [json.encode(block)], structured: encoded, isError: false }
+}
+
+// A failed call, reported to the model so it can correct itself and try again.
+fn failure(message: string): ToolResult {
+    let block: json.Value = { type: "text", text: message }
+    return ToolResult { content: [json.encode(block)], structured: "", isError: true }
+}
+
+fn image(base64Data: string, mimeType: string): ToolResult {
+    let block: json.Value = { type: "image", data: base64Data, mimeType: mimeType }
+    return ToolResult { content: [json.encode(block)], structured: "", isError: false }
+}
+
+fn link(uri: string, name: string, mimeType: string): ToolResult {
+    let block: json.Value = { type: "resource_link", uri: uri, name: name, mimeType: mimeType }
+    return ToolResult { content: [json.encode(block)], structured: "", isError: false }
+}
+
+// Any content block, written as it is.
+fn block(content: json.Value): ToolResult {
+    return ToolResult { content: [json.encode(content)], structured: "", isError: false }
+}
+
+struct ToolDef {
+    handler: fn(Call): ToolResult
+    name: string
+    title: string
+    description: string
+    schema: string
+    outputSchema: string
+    annotations: string
+    headerNames: string[] // x-mcp-header names, and the property paths they mirror
+    headerPaths: string[]
+}
+
+struct ResourceDef {
+    reader: fn(string): string
+    uri: string
+    name: string
+    description: string
+    mimeType: string
+}
+
+struct PromptDef {
+    render: fn(json.Value): string
+    name: string
+    description: string
+    arguments: string // the JSON of [{name, description, required}]
+    required: string[]
+}
+
+// What dispatch produced: the JSON-RPC reply, "" for a notification, and the
+// HTTP status the Streamable HTTP transport sends it with.
+struct Reply {
+    body: string
+    status: int
+}
+
+struct Server {
+    tools: ToolDef[]
+    resources: ResourceDef[]
+    prompts: PromptDef[]
+    origins: string[]
+    name: string
+    version: string
+    instructions: string
+    token: string
+    path: string
+    scope: string
+    page: int
+    ttl: int
+
+    private fn clone(): Server {
+        return Server {
+            tools: self.tools[:],
+            resources: self.resources[:],
+            prompts: self.prompts[:],
+            origins: self.origins[:],
+            name: self.name,
+            version: self.version,
+            instructions: self.instructions,
+            token: self.token,
+            path: self.path,
+            scope: self.scope,
+            page: self.page,
+            ttl: self.ttl
+        }
+    }
+
+    // A tool. schema is the JSON Schema of its arguments; an argument marked
+    // "x-mcp-header": "Name" is also sent as the Mcp-Param-Name HTTP header.
+    fn tool(name: string, description: string, schema: json.Value, handler: fn(Call): ToolResult): Server {
+        let n: Server = self.clone()
+        let names: string[] = []
+        let paths: string[] = []
+        headerParams(schema, "", names, paths)
+        n.tools.push(
+            ToolDef {
+                handler: handler,
+                name: name,
+                title: "",
+                description: description,
+                schema: json.encode(schema),
+                outputSchema: "",
+                annotations: "",
+                headerNames: names,
+                headerPaths: paths
+            }
+        )
+        return n
+    }
+
+    // A display title for the tool added last.
+    fn toolTitle(title: string): Server {
+        let n: Server = self.clone()
+        let tools: ToolDef[] = n.tools
+        if (tools.len() > 0) {
+            let last: ToolDef = tools[tools.len() - 1]
+            last.title = title
+            tools[tools.len() - 1] = last
+        }
+
+        return n
+    }
+
+    // The JSON Schema of the structured result of the tool added last. Its
+    // handler must then return structured(...) results that match it.
+    fn toolOutput(schema: json.Value): Server {
+        let n: Server = self.clone()
+        let tools: ToolDef[] = n.tools
+        if (tools.len() > 0) {
+            let last: ToolDef = tools[tools.len() - 1]
+            last.outputSchema = json.encode(schema)
+            tools[tools.len() - 1] = last
+        }
+
+        return n
+    }
+
+    // Hints for the tool added last: readOnlyHint, destructiveHint, idempotentHint,
+    // openWorldHint. Clients treat them as untrusted.
+    fn toolAnnotations(annotations: json.Value): Server {
+        let n: Server = self.clone()
+        let tools: ToolDef[] = n.tools
+        if (tools.len() > 0) {
+            let last: ToolDef = tools[tools.len() - 1]
+            last.annotations = json.encode(annotations)
+            tools[tools.len() - 1] = last
+        }
+
+        return n
+    }
+
+    // A resource whose text reader returns when it is read.
+    fn resource(uri: string, name: string, mimeType: string, reader: fn(string): string): Server {
+        let n: Server = self.clone()
+        n.resources.push(ResourceDef { reader: reader, uri: uri, name: name, description: "", mimeType: mimeType })
+        return n
+    }
+
+    // A prompt. arguments is [{name, description, required}]; render gets the
+    // arguments object and returns the text of the user message.
+    fn prompt(name: string, description: string, arguments: json.Value, render: fn(json.Value): string): Server {
+        let n: Server = self.clone()
+        let required: string[] = []
+        for (let i: int = 0; i < arguments.len(); i = i + 1) {
+            if (arguments[i]["required"].asBool()) {
+                required.push(arguments[i]["name"].asString())
+            }
+        }
+
+        let args: string = "[]"
+        if (arguments.isArray()) {
+            args = json.encode(arguments)
+        }
+
+        n.prompts.push(
+            PromptDef { render: render, name: name, description: description, arguments: args, required: required }
+        )
+        return n
+    }
+
+    // Guidance for the model on how to use this server.
+    fn withInstructions(text: string): Server {
+        let n: Server = self.clone()
+        n.instructions = text
+        return n
+    }
+
+    // How many items a list returns before it pages. 100 by default.
+    fn pageSize(items: int): Server {
+        let n: Server = self.clone()
+        n.page = items
+        return n
+    }
+
+    // How long clients may cache lists and reads, and whether shared caches may
+    // ("public", the default) or only the caller ("private").
+    fn caching(ttlMs: int, scope: string): Server {
+        let n: Server = self.clone()
+        n.ttl = ttlMs
+        n.scope = scope
+        return n
+    }
+
+    // Over HTTP, require Authorization: Bearer <token>.
+    fn requireToken(token: string): Server {
+        let n: Server = self.clone()
+        n.token = token
+        return n
+    }
+
+    // Over HTTP, accept requests from this browser origin ("https://app.example.com",
+    // or "*" for any). Localhost origins are always accepted; others are refused
+    // with 403, against DNS rebinding.
+    fn allowOrigin(origin: string): Server {
+        let n: Server = self.clone()
+        n.origins.push(origin)
+        return n
+    }
+
+    // The HTTP path of the MCP endpoint, "/mcp" by default.
+    fn at(path: string): Server {
+        let n: Server = self.clone()
+        n.path = path
+        return n
+    }
+
+    // Serve on stdin and stdout until stdin closes. Anything else this process
+    // prints to stdout would corrupt the stream: log with mcp.log.
+    fn serveStdio(): void {
+        while (true) {
+            let eof: int = 0
+            let line: string = sh.stdinLine(eof)
+            if (eof == 1) {
+                return
+            }
+
+            if (line.trim().isEmpty()) {
+                continue
+            }
+
+            let out: string = self.handle(line)
+            if (!out.isEmpty() && sh.stdoutLine(out, num.toLong(out.len())) != 0) {
+                return
+            }
+        }
+    }
+
+    // Serve Streamable HTTP on 127.0.0.1:port. Blocks.
+    fn serveHttp(port: int): void {
+        self.serveHttpOn("127.0.0.1", port)
+    }
+
+    // The same on another interface, such as "0.0.0.0" behind a proxy. Set a
+    // token with requireToken before exposing a server beyond this machine.
+    fn serveHttpOn(host: string, port: int): void {
+        let me: Server = self.clone()
+        let path: string = me.path
+        http.route("POST", path, fn(req: http.HttpRequest): http.HttpResponse {
+            return me.serveRequest(req)
+        })
+        http.route("GET", path, fn(): http.HttpResponse {
+            return http.responseWith(405, "", "text/plain", "allow: POST\n")
+        })
+        http.route("DELETE", path, fn(): http.HttpResponse {
+            return http.responseWith(405, "", "text/plain", "allow: POST\n")
+        })
+        http.listenOn(host, port)
+    }
+
+    // One HTTP request to the MCP endpoint, for mounting the server in an
+    // application's own routes.
+    fn serveRequest(req: http.HttpRequest): http.HttpResponse {
+        let origin: string = req.headers.get("origin")
+        if (!origin.isEmpty() && !self.originAllowed(origin)) {
+            return http.response(
+                403,
+                errorText("null", INVALID_REQUEST, "Forbidden: origin not allowed", ""),
+                "application/json"
+            )
+        }
+
+        if (!self.token.isEmpty() && !sameText(req.headers.get("authorization"), "Bearer " + self.token)) {
+            return http.responseWith(
+                401,
+                errorText("null", INVALID_REQUEST, "Unauthorized", ""),
+                "application/json",
+                "www-authenticate: Bearer\n"
+            )
+        }
+
+        let r: Reply = self.dispatch(req.body, true, req.headers)
+        if (r.body.isEmpty()) {
+            return http.response(r.status, "", "application/json")
+        }
+
+        return http.response(r.status, r.body, "application/json")
+    }
+
+    // One message, as the stdio transport carries it: the reply, or "" for a
+    // notification.
+    fn handle(line: string): string {
+        let none: map[string, string] = {}
+        return self.dispatch(line, false, none).body
+    }
+
+    fn dispatch(text: string, overHttp: bool, headers: map[string, string]): Reply {
+        let msg: json.Value = parsed(text)
+        if (msg.isNull()) {
+            return Reply { body: errorText("null", PARSE_ERROR, "Parse error", ""), status: 400 }
+        }
+
+        if (!msg.isObject()) {
+            return Reply {
+                body: errorText("null", INVALID_REQUEST, "Invalid Request: expected one JSON-RPC object", ""),
+                status: 400
+            }
+        }
+
+        let id: string = "null"
+        if (msg.has("id")) {
+            id = json.encode(msg["id"])
+        }
+
+        if (msg["jsonrpc"].asString() != "2.0" || !msg["method"].isString()) {
+            return Reply { body: errorText(id, INVALID_REQUEST, "Invalid Request", ""), status: 400 }
+        }
+
+        if (!msg.has("id")) {
+            // notifications/initialized, notifications/cancelled: requests here are
+            // answered as they arrive, so there is nothing to do.
+            return Reply { body: "", status: 202 }
+        }
+
+        if (!msg["id"].isString() && !msg["id"].isNumber()) {
+            return Reply {
+                body: errorText("null", INVALID_REQUEST, "Invalid Request: id must be a string or a number", ""),
+                status: 400
+            }
+        }
+
+        let method: string = msg["method"].asString()
+        let params: json.Value = msg["params"]
+        if (method == "initialize") {
+            return Reply { body: resultText(id, self.initialized(params)), status: 200 }
+        }
+
+        if (method == "ping") {
+            return Reply { body: resultText(id, "{}"), status: 200 }
+        }
+
+        let meta: json.Value = params["_meta"]
+        let modern: bool = !meta[META_VERSION].isNull()
+        let version: string = ""
+        if (modern) {
+            version = meta[META_VERSION].asString()
+            if (!modernVersions().contains(version)) {
+                let data: string =
+                    "{\"supported\":" + json.encode(modernVersions()) + ",\"requested\":" + json.encode(version) + "}"
+                return Reply {
+                    body: errorText(id, UNSUPPORTED_VERSION, "Unsupported protocol version", data),
+                    status: 400
+                }
+            }
+
+            if (!meta[META_CAPS].isObject()) {
+                return Reply {
+                    body: errorText(id, INVALID_PARAMS, "Invalid params: _meta is missing " + META_CAPS, ""),
+                    status: 400
+                }
+            }
+
+            if (overHttp) {
+                let mismatch: string = headerMismatch(headers, version, method, params)
+                if (!mismatch.isEmpty()) {
+                    return Reply {
+                        body: errorText(id, HEADER_MISMATCH, "Header mismatch: " + mismatch, ""),
+                        status: 400
+                    }
+                }
+            }
+        } else {
+            if (method == "server/discover") {
+                return Reply {
+                    body: errorText(id, INVALID_PARAMS, "Invalid params: _meta is missing " + META_VERSION, ""),
+                    status: 400
+                }
+            }
+
+            let asked: string = headers.get("mcp-protocol-version")
+            if (overHttp && !asked.isEmpty() && !legacyVersions().contains(asked)) {
+                return Reply {
+                    body: errorText(id, INVALID_REQUEST, "Bad Request: unsupported MCP-Protocol-Version " + asked, ""),
+                    status: 400
+                }
+            }
+
+            version = asked
+        }
+
+        let out: Outcome = self.route(method, params, meta, version, headers, overHttp)
+        if (out.code != 0) {
+            let status: int = 200
+            if (out.code == METHOD_NOT_FOUND && modern) {
+                status = 404
+            } else if (out.code == HEADER_MISMATCH) {
+                status = 400
+            }
+
+            return Reply { body: errorText(id, out.code, out.message, out.data), status: status }
+        }
+
+        let result: string = out.result
+        if (modern) {
+            result = self.modernResult(out.result, out.cacheable)
+        }
+
+        return Reply { body: resultText(id, result), status: 200 }
+    }
+
+    private fn route(
+        method: string,
+        params: json.Value,
+        meta: json.Value,
+        version: string,
+        headers: map[string, string],
+        overHttp: bool
+    ): Outcome {
+        if (method == "server/discover") {
+            return ok(self.discovered(), true)
+        }
+
+        if (method == "tools/list" && self.tools.len() > 0) {
+            return self.listTools(params)
+        }
+
+        if (method == "tools/call" && self.tools.len() > 0) {
+            return self.callTool(params, meta, version, headers, overHttp)
+        }
+
+        if (method == "resources/list" && self.resources.len() > 0) {
+            return self.listResources(params)
+        }
+
+        if (method == "resources/templates/list" && self.resources.len() > 0) {
+            return ok("{\"resourceTemplates\":[]}", true)
+        }
+
+        if (method == "resources/read" && self.resources.len() > 0) {
+            return self.readResource(params)
+        }
+
+        if (method == "prompts/list" && self.prompts.len() > 0) {
+            return self.listPrompts(params)
+        }
+
+        if (method == "prompts/get" && self.prompts.len() > 0) {
+            return self.getPrompt(params)
+        }
+
+        return fail(METHOD_NOT_FOUND, "Method not found: " + method, "")
+    }
+
+    private fn capabilities(): string {
+        let parts: string[] = []
+        if (self.tools.len() > 0) {
+            parts.push("\"tools\":{}")
+        }
+
+        if (self.resources.len() > 0) {
+            parts.push("\"resources\":{}")
+        }
+
+        if (self.prompts.len() > 0) {
+            parts.push("\"prompts\":{}")
+        }
+
+        return "{" + joined(parts, ",") + "}"
+    }
+
+    private fn serverInfo(): string {
+        return "{\"name\":" + json.encode(self.name) + ",\"version\":" + json.encode(self.version) + "}"
+    }
+
+    private fn initialized(params: json.Value): string {
+        let asked: string = params["protocolVersion"].asString()
+        let chosen: string = LEGACY_LATEST
+        if (legacyVersions().contains(asked)) {
+            chosen = asked
+        }
+
+        let b = StringBuilder()
+        b.append("{\"protocolVersion\":")
+        b.append(json.encode(chosen))
+        b.append(",\"capabilities\":")
+        b.append(self.capabilities())
+        b.append(",\"serverInfo\":")
+        b.append(self.serverInfo())
+        if (!self.instructions.isEmpty()) {
+            b.append(",\"instructions\":")
+            b.append(json.encode(self.instructions))
+        }
+
+        b.append("}")
+        return b.toString()
+    }
+
+    private fn discovered(): string {
+        let b = StringBuilder()
+        b.append("{\"supportedVersions\":")
+        b.append(json.encode(modernVersions()))
+        b.append(",\"capabilities\":")
+        b.append(self.capabilities())
+        if (!self.instructions.isEmpty()) {
+            b.append(",\"instructions\":")
+            b.append(json.encode(self.instructions))
+        }
+
+        b.append("}")
+        return b.toString()
+    }
+
+    // A result as 2026-07-28 writes it: resultType, the server's identity, and
+    // for lists and reads, how long it may be cached.
+    private fn modernResult(result: string, cacheable: bool): string {
+        let b = StringBuilder()
+        b.append(result.substring(0, result.len() - 1))
+        if (result.len() > 2) {
+            b.append(",")
+        }
+
+        b.append("\"resultType\":\"complete\",\"_meta\":{\"")
+        b.append(META_SERVER)
+        b.append("\":")
+        b.append(self.serverInfo())
+        b.append("}")
+        if (cacheable) {
+            b.append(",\"ttlMs\":")
+            b.append(self.ttl)
+            b.append(",\"cacheScope\":")
+            b.append(json.encode(self.scope))
+        }
+
+        b.append("}")
+        return b.toString()
+    }
+
+    private fn pageOf(params: json.Value, total: int): int[] {
+        let start: int = 0
+        if (!params["cursor"].isNull()) {
+            let decoded: string = crypto.base64Decode(params["cursor"].asString())
+            if (!decoded.startsWith("o:") || !decoded.substring(2, decoded.len()).isDigit()) {
+                return [-1, 0]
+            }
+
+            start = str.toInt(decoded.substring(2, decoded.len()))
+            if (start > total) {
+                return [-1, 0]
+            }
+        }
+
+        let end: int = start + self.page
+        if (end > total) {
+            end = total
+        }
+
+        return [start, end]
+    }
+
+    private fn listTools(params: json.Value): Outcome {
+        let span: int[] = self.pageOf(params, self.tools.len())
+        if (span[0] < 0) {
+            return fail(INVALID_PARAMS, "Invalid params: unknown cursor", "")
+        }
+
+        let b = StringBuilder()
+        b.append("{\"tools\":[")
+        for (let i: int = span[0]; i < span[1]; i = i + 1) {
+            let t: ToolDef = self.tools[i]
+            if (i > span[0]) {
+                b.append(",")
+            }
+
+            b.append("{\"name\":")
+            b.append(json.encode(t.name))
+            if (!t.title.isEmpty()) {
+                b.append(",\"title\":")
+                b.append(json.encode(t.title))
+            }
+
+            b.append(",\"description\":")
+            b.append(json.encode(t.description))
+            b.append(",\"inputSchema\":")
+            b.append(t.schema)
+            if (!t.outputSchema.isEmpty()) {
+                b.append(",\"outputSchema\":")
+                b.append(t.outputSchema)
+            }
+
+            if (!t.annotations.isEmpty()) {
+                b.append(",\"annotations\":")
+                b.append(t.annotations)
+            }
+
+            b.append("}")
+        }
+
+        b.append("]")
+        appendCursor(b, span[1], self.tools.len())
+        b.append("}")
+        return ok(b.toString(), true)
+    }
+
+    private fn callTool(
+        params: json.Value,
+        meta: json.Value,
+        version: string,
+        headers: map[string, string],
+        overHttp: bool
+    ): Outcome {
+        if (!params["name"].isString()) {
+            return fail(INVALID_PARAMS, "Invalid params: name is required", "")
+        }
+
+        let name: string = params["name"].asString()
+        let at: int = -1
+        for (let i: int = 0; i < self.tools.len(); i = i + 1) {
+            if (self.tools[i].name == name) {
+                at = i
+            }
+        }
+
+        if (at < 0) {
+            return fail(INVALID_PARAMS, "Unknown tool: " + name, "")
+        }
+
+        let t: ToolDef = self.tools[at]
+        let args: json.Value = params["arguments"]
+        if (args.isNull()) {
+            args = parsed("{}")
+        }
+
+        if (!args.isObject()) {
+            return fail(INVALID_PARAMS, "Invalid params: arguments must be an object", "")
+        }
+
+        if (overHttp && !version.isEmpty() && modernVersions().contains(version)) {
+            let mismatch: string = paramHeaderMismatch(t, args, headers)
+            if (!mismatch.isEmpty()) {
+                return fail(HEADER_MISMATCH, "Header mismatch: " + mismatch, "")
+            }
+        }
+
+        let invalid: string = validate(parsed(t.schema), args)
+        let r: ToolResult = failure("Invalid arguments: " + invalid)
+        if (invalid.isEmpty()) {
+            try {
+                r = t.handler(Call { args: args, meta: meta, name: name, version: version })
+            } catch (e: Exception) {
+                r = failure(e.message)
+            }
+        }
+
+        let b = StringBuilder()
+        b.append("{\"content\":[")
+        for (let i: int = 0; i < r.content.len(); i = i + 1) {
+            if (i > 0) {
+                b.append(",")
+            }
+
+            b.append(r.content[i])
+        }
+
+        b.append("]")
+        if (!r.structured.isEmpty()) {
+            b.append(",\"structuredContent\":")
+            b.append(r.structured)
+        }
+
+        b.append(",\"isError\":")
+        b.append(r.isError)
+        b.append("}")
+        return ok(b.toString(), false)
+    }
+
+    private fn listResources(params: json.Value): Outcome {
+        let span: int[] = self.pageOf(params, self.resources.len())
+        if (span[0] < 0) {
+            return fail(INVALID_PARAMS, "Invalid params: unknown cursor", "")
+        }
+
+        let b = StringBuilder()
+        b.append("{\"resources\":[")
+        for (let i: int = span[0]; i < span[1]; i = i + 1) {
+            let r: ResourceDef = self.resources[i]
+            if (i > span[0]) {
+                b.append(",")
+            }
+
+            b.append("{\"uri\":")
+            b.append(json.encode(r.uri))
+            b.append(",\"name\":")
+            b.append(json.encode(r.name))
+            if (!r.mimeType.isEmpty()) {
+                b.append(",\"mimeType\":")
+                b.append(json.encode(r.mimeType))
+            }
+
+            b.append("}")
+        }
+
+        b.append("]")
+        appendCursor(b, span[1], self.resources.len())
+        b.append("}")
+        return ok(b.toString(), true)
+    }
+
+    private fn readResource(params: json.Value): Outcome {
+        let uri: string = params["uri"].asString()
+        foreach (self.resources as r) {
+            if (r.uri == uri) {
+                let content: string = ""
+                try {
+                    content = r.reader(uri)
+                } catch (e: Exception) {
+                    return fail(INTERNAL_ERROR, "Internal error: " + e.message, "")
+                }
+
+                let b = StringBuilder()
+                b.append("{\"contents\":[{\"uri\":")
+                b.append(json.encode(uri))
+                if (!r.mimeType.isEmpty()) {
+                    b.append(",\"mimeType\":")
+                    b.append(json.encode(r.mimeType))
+                }
+
+                b.append(",\"text\":")
+                b.append(json.encode(content))
+                b.append("}]}")
+                return ok(b.toString(), true)
+            }
+        }
+
+        return fail(INVALID_PARAMS, "Resource not found", "{\"uri\":" + json.encode(uri) + "}")
+    }
+
+    private fn listPrompts(params: json.Value): Outcome {
+        let span: int[] = self.pageOf(params, self.prompts.len())
+        if (span[0] < 0) {
+            return fail(INVALID_PARAMS, "Invalid params: unknown cursor", "")
+        }
+
+        let b = StringBuilder()
+        b.append("{\"prompts\":[")
+        for (let i: int = span[0]; i < span[1]; i = i + 1) {
+            let p: PromptDef = self.prompts[i]
+            if (i > span[0]) {
+                b.append(",")
+            }
+
+            b.append("{\"name\":")
+            b.append(json.encode(p.name))
+            b.append(",\"description\":")
+            b.append(json.encode(p.description))
+            b.append(",\"arguments\":")
+            b.append(p.arguments)
+            b.append("}")
+        }
+
+        b.append("]")
+        appendCursor(b, span[1], self.prompts.len())
+        b.append("}")
+        return ok(b.toString(), true)
+    }
+
+    private fn getPrompt(params: json.Value): Outcome {
+        let name: string = params["name"].asString()
+        foreach (self.prompts as p) {
+            if (p.name == name) {
+                let args: json.Value = params["arguments"]
+                if (args.isNull()) {
+                    args = parsed("{}")
+                }
+
+                foreach (p.required as want) {
+                    if (!args.has(want)) {
+                        return fail(INVALID_PARAMS, "Invalid params: missing required argument " + want, "")
+                    }
+                }
+
+                let rendered: string = ""
+                try {
+                    rendered = p.render(args)
+                } catch (e: Exception) {
+                    return fail(INTERNAL_ERROR, "Internal error: " + e.message, "")
+                }
+
+                let b = StringBuilder()
+                b.append("{\"description\":")
+                b.append(json.encode(p.description))
+                b.append(",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":")
+                b.append(json.encode(rendered))
+                b.append("}}]}")
+                return ok(b.toString(), false)
+            }
+        }
+
+        return fail(INVALID_PARAMS, "Invalid params: unknown prompt " + name, "")
+    }
+
+    private fn originAllowed(origin: string): bool {
+        if (self.origins.contains("*") || self.origins.contains(origin)) {
+            return true
+        }
+
+        let host: string = origin
+        let at: int = host.indexOf("://")
+        if (at >= 0) {
+            host = host.substring(at + 3, host.len())
+        }
+
+        if (host.startsWith("[")) {
+            let close: int = host.indexOf("]")
+            if (close > 0) {
+                host = host.substring(0, close + 1)
+            }
+        } else {
+            let colon: int = host.indexOf(":")
+            if (colon >= 0) {
+                host = host.substring(0, colon)
+            }
+
+            let slash: int = host.indexOf("/")
+            if (slash >= 0) {
+                host = host.substring(0, slash)
+            }
+        }
+
+        return host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+    }
+}
+
+struct Outcome {
+    result: string
+    message: string
+    data: string
+    code: int
+    cacheable: bool
+}
+
+fn ok(result: string, cacheable: bool): Outcome {
+    return Outcome { result: result, message: "", data: "", code: 0, cacheable: cacheable }
+}
+
+fn fail(code: int, message: string, data: string): Outcome {
+    return Outcome { result: "", message: message, data: data, code: code, cacheable: false }
+}
+
+fn server(name: string, version: string): Server {
+    return Server {
+        tools: [],
+        resources: [],
+        prompts: [],
+        origins: [],
+        name: name,
+        version: version,
+        instructions: "",
+        token: "",
+        path: "/mcp",
+        scope: "public",
+        page: 100,
+        ttl: 60000
+    }
+}
+
+fn appendCursor(b: StringBuilder, end: int, total: int): void {
+    if (end < total) {
+        b.append(",\"nextCursor\":")
+        b.append(json.encode(crypto.base64Encode("o:" + str.fromInt(end))))
+    }
+}
+
+fn resultText(id: string, result: string): string {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}"
+}
+
+fn errorText(id: string, code: int, message: string, data: string): string {
+    let b = StringBuilder()
+    b.append("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.append(id)
+    b.append(",\"error\":{\"code\":")
+    b.append(code)
+    b.append(",\"message\":")
+    b.append(json.encode(message))
+    if (!data.isEmpty()) {
+        b.append(",\"data\":")
+        b.append(data)
+    }
+
+    b.append("}}")
+    return b.toString()
+}
+
+// The request headers 2026-07-28 mirrors from the body, checked against it:
+// MCP-Protocol-Version, Mcp-Method, and Mcp-Name for the calls that name a
+// tool, resource or prompt. "" when they agree.
+fn headerMismatch(headers: map[string, string], version: string, method: string, params: json.Value): string {
+    let v: string = headers.get("mcp-protocol-version")
+    if (v.isEmpty()) {
+        return "MCP-Protocol-Version header is required"
+    }
+
+    if (v != version) {
+        return "MCP-Protocol-Version header value '" + v + "' does not match body value '" + version + "'"
+    }
+
+    let m: string = headers.get("mcp-method")
+    if (m.isEmpty()) {
+        return "Mcp-Method header is required"
+    }
+
+    if (m != method) {
+        return "Mcp-Method header value '" + m + "' does not match body value '" + method + "'"
+    }
+
+    let want: string = ""
+    if (method == "tools/call" || method == "prompts/get") {
+        want = params["name"].asString()
+    } else if (method == "resources/read") {
+        want = params["uri"].asString()
+    } else {
+        return ""
+    }
+
+    if (!headers.has("mcp-name")) {
+        return "Mcp-Name header is required"
+    }
+
+    let got: string = decodeHeader(headers.get("mcp-name"))
+    if (got != want) {
+        return "Mcp-Name header value '" + got + "' does not match body value '" + want + "'"
+    }
+
+    return ""
+}
+
+// The Mcp-Param-* headers a tool's x-mcp-header arguments must be sent with.
+fn paramHeaderMismatch(t: ToolDef, args: json.Value, headers: map[string, string]): string {
+    for (let i: int = 0; i < t.headerNames.len(); i = i + 1) {
+        let value: json.Value = valueAt(args, t.headerPaths[i])
+        let key: string = "mcp-param-" + t.headerNames[i].toLower()
+        if (value.isNull()) {
+            continue
+        }
+
+        if (!headers.has(key)) {
+            return "Mcp-Param-" + t.headerNames[i] + " header is required"
+        }
+
+        let got: string = decodeHeader(headers.get(key))
+        let want: string = headerValue(value)
+        if (got != want && !(value.isNumber() && str.toDouble(got) == value.asDouble())) {
+            return "Mcp-Param-" +
+                t.headerNames[i] +
+                " header value '" +
+                got +
+                "' does not match body value '" +
+                want +
+                "'"
+        }
+    }
+
+    return ""
+}
+
+// The x-mcp-header annotations of a schema, with the property paths they sit
+// at: reachable from the root through properties alone.
+fn headerParams(schema: json.Value, prefix: string, names: string[], paths: string[]): void {
+    let props: json.Value = schema["properties"]
+    if (!props.isObject()) {
+        return
+    }
+
+    foreach (props.keys() as k) {
+        let p: json.Value = props[k]
+        let path: string = k
+        if (!prefix.isEmpty()) {
+            path = prefix + "." + k
+        }
+
+        if (p["x-mcp-header"].isString()) {
+            names.push(p["x-mcp-header"].asString())
+            paths.push(path)
+        }
+
+        headerParams(p, path, names, paths)
+    }
+}
+
+fn valueAt(args: json.Value, path: string): json.Value {
+    let v: json.Value = args
+    foreach (path.split(".") as part) {
+        v = v[part]
+    }
+
+    return v
+}
+
+// A primitive as a header carries it.
+fn headerValue(v: json.Value): string {
+    if (v.isBool()) {
+        if (v.asBool()) {
+            return "true"
+        }
+
+        return "false"
+    }
+
+    return v.asString()
+}
+
+// A header value as sent: the value itself, or =?base64?...?= for one that is
+// not plain ASCII, has spaces at either end, or looks like that form itself.
+fn encodeHeader(value: string): string {
+    let plain: bool = value.trim() == value
+    if (value.startsWith("=?base64?") && value.endsWith("?=")) {
+        plain = false
+    }
+
+    for (let i: int = 0; i < value.len() && plain; i = i + 1) {
+        let c: int = num.toInt(value.charAt(i))
+        if ((c < 32 && c != 9) || c > 126) {
+            plain = false
+        }
+    }
+
+    if (plain) {
+        return value
+    }
+
+    return "=?base64?" + crypto.base64Encode(value) + "?="
+}
+
+fn decodeHeader(value: string): string {
+    if (value.startsWith("=?base64?") && value.endsWith("?=") && value.len() >= 11) {
+        return crypto.base64Decode(value.substring(9, value.len() - 2))
+    }
+
+    return value
+}
+
+// Arguments checked against the parts of a JSON Schema a model gets wrong most:
+// required properties, the type of each property, and properties the schema
+// does not allow. "" when they pass. It does not replace validation in the
+// handler; it catches the mistakes a model can fix when told.
+fn validate(schema: json.Value, args: json.Value): string {
+    let required: json.Value = schema["required"]
+    for (let i: int = 0; i < required.len(); i = i + 1) {
+        let key: string = required[i].asString()
+        if (!args.has(key) || args[key].isNull()) {
+            return "missing required argument '" + key + "'"
+        }
+    }
+
+    let props: json.Value = schema["properties"]
+    foreach (args.keys() as k) {
+        if (!props.has(k)) {
+            if (schema["additionalProperties"].isBool() && !schema["additionalProperties"].asBool()) {
+                return "unexpected argument '" + k + "'"
+            }
+
+            continue
+        }
+
+        let type: json.Value = props[k]["type"]
+        if (type.isNull()) {
+            continue
+        }
+
+        let fits: bool = false
+        if (type.isArray()) {
+            for (let i: int = 0; i < type.len(); i = i + 1) {
+                if (isType(args[k], type[i].asString())) {
+                    fits = true
+                }
+            }
+        } else {
+            fits = isType(args[k], type.asString())
+        }
+
+        if (!fits) {
+            return "argument '" + k + "' must be " + json.encode(type)
+        }
+    }
+
+    return ""
+}
+
+fn isType(v: json.Value, type: string): bool {
+    if (type == "string") {
+        return v.isString()
+    }
+
+    if (type == "integer") {
+        return v.isNumber() && v.asDouble() == math.floor(v.asDouble())
+    }
+
+    if (type == "number") {
+        return v.isNumber()
+    }
+
+    if (type == "boolean") {
+        return v.isBool()
+    }
+
+    if (type == "object") {
+        return v.isObject()
+    }
+
+    if (type == "array") {
+        return v.isArray()
+    }
+
+    if (type == "null") {
+        return v.isNull()
+    }
+
+    return true
+}
+
+// Client side.
+
+struct ToolInfo {
+    inputSchema: json.Value
+    outputSchema: json.Value
+    annotations: json.Value
+    name: string
+    title: string
+    description: string
+}
+
+struct ResourceInfo {
+    uri: string
+    name: string
+    title: string
+    description: string
+    mimeType: string
+}
+
+struct PromptInfo {
+    arguments: json.Value
+    name: string
+    title: string
+    description: string
+}
+
+struct CallResult {
+    content: json.Value // the content blocks
+    structured: json.Value // structuredContent, null when there is none
+    text: string // every text block, joined by newlines
+    isError: bool
+}
+
+// What one exchange brought back: the JSON-RPC message, the HTTP status (200
+// on stdio), and the response's headers.
+struct Exchanged {
+    doc: json.Value
+    headers: string
+    status: int
+}
+
+struct Client {
+    proc: PProc?
+    schemas: map[string, string] // tool name to inputSchema, for x-mcp-header
+    ids: int[]
+    url: string
+    headers: string
+    version: string
+    session: string
+    serverName: string
+    serverVersion: string
+    instructions: string
+    capabilities: string
+    clientName: string
+    timeoutMs: int
+    legacy: bool
+
+    // The negotiated protocol version, and whether it is one of the
+    // handshake-based revisions.
+    fn protocolVersion(): string {
+        return self.version
+    }
+
+    fn isLegacy(): bool {
+        return self.legacy
+    }
+
+    fn withTimeout(ms: int): Client {
+        let n: Client = self.copied()
+        n.timeoutMs = ms
+        return n
+    }
+
+    private fn copied(): Client {
+        return Client {
+            proc: self.proc,
+            schemas: self.schemas,
+            ids: self.ids,
+            url: self.url,
+            headers: self.headers,
+            version: self.version,
+            session: self.session,
+            serverName: self.serverName,
+            serverVersion: self.serverVersion,
+            instructions: self.instructions,
+            capabilities: self.capabilities,
+            clientName: self.clientName,
+            timeoutMs: self.timeoutMs,
+            legacy: self.legacy
+        }
+    }
+
+    fn hasTools(): bool {
+        return parsed(self.capabilities).has("tools")
+    }
+
+    fn hasResources(): bool {
+        return parsed(self.capabilities).has("resources")
+    }
+
+    fn hasPrompts(): bool {
+        return parsed(self.capabilities).has("prompts")
+    }
+
+    // Every tool, through every page.
+    fn listTools(): ToolInfo[] throws McpError {
+        let out: ToolInfo[] = []
+        let cursor: string = ""
+        while (true) {
+            let r: json.Value = self.call("tools/list", cursorParam(cursor), "")
+            let tools: json.Value = r["tools"]
+            for (let i: int = 0; i < tools.len(); i = i + 1) {
+                let t: json.Value = tools[i]
+                let invalid: string = ""
+                if (!self.url.isEmpty()) {
+                    invalid = headerAnnotationProblem(t["inputSchema"])
+                }
+
+                if (!invalid.isEmpty()) {
+                    log("mcp: ignoring tool " + t["name"].asString() + ": " + invalid)
+                    continue
+                }
+
+                self.schemas.set(t["name"].asString(), json.encode(t["inputSchema"]))
+                out.push(
+                    ToolInfo {
+                        inputSchema: t["inputSchema"],
+                        outputSchema: t["outputSchema"],
+                        annotations: t["annotations"],
+                        name: t["name"].asString(),
+                        title: t["title"].asString(),
+                        description: t["description"].asString()
+                    }
+                )
+            }
+
+            cursor = r["nextCursor"].asString()
+            if (r["nextCursor"].isNull() || cursor.isEmpty()) {
+                return out
+            }
+        }
+    }
+
+    fn callTool(name: string, args: json.Value): CallResult throws McpError {
+        let params: string = "\"name\":" + json.encode(name) + ",\"arguments\":" + objectOr(args)
+        let r: json.Value = parsed("null")
+        try {
+            r = self.call("tools/call", params, name, args)
+        } catch (e: McpError) {
+            // The tool's schema may have gained an x-mcp-header since it was
+            // listed: list again, and send once more with the headers it asks for.
+            if (e.code != HEADER_MISMATCH || self.url.isEmpty()) {
+                throw e
+            }
+
+            self.listTools()
+            r = self.call("tools/call", params, name, args)
+        }
+
+        let content: json.Value = r["content"]
+        let lines: string[] = []
+        for (let i: int = 0; i < content.len(); i = i + 1) {
+            if (content[i]["type"].asString() == "text") {
+                lines.push(content[i]["text"].asString())
+            }
+        }
+
+        return CallResult {
+            content: content,
+            structured: r["structuredContent"],
+            text: joined(lines, "\n"),
+            isError: r["isError"].asBool()
+        }
+    }
+
+    fn listResources(): ResourceInfo[] throws McpError {
+        let out: ResourceInfo[] = []
+        let cursor: string = ""
+        while (true) {
+            let r: json.Value = self.call("resources/list", cursorParam(cursor), "")
+            let items: json.Value = r["resources"]
+            for (let i: int = 0; i < items.len(); i = i + 1) {
+                let x: json.Value = items[i]
+                out.push(
+                    ResourceInfo {
+                        uri: x["uri"].asString(),
+                        name: x["name"].asString(),
+                        title: x["title"].asString(),
+                        description: x["description"].asString(),
+                        mimeType: x["mimeType"].asString()
+                    }
+                )
+            }
+
+            cursor = r["nextCursor"].asString()
+            if (r["nextCursor"].isNull() || cursor.isEmpty()) {
+                return out
+            }
+        }
+    }
+
+    // The contents of a resource: [{uri, mimeType, text | blob}].
+    fn readResource(uri: string): json.Value throws McpError {
+        let r: json.Value = self.call("resources/read", "\"uri\":" + json.encode(uri), uri)
+        return r["contents"]
+    }
+
+    // The text of a resource, its parts joined.
+    fn readText(uri: string): string throws McpError {
+        let contents: json.Value = self.readResource(uri)
+        let b = StringBuilder()
+        for (let i: int = 0; i < contents.len(); i = i + 1) {
+            b.append(contents[i]["text"].asString())
+        }
+
+        return b.toString()
+    }
+
+    fn listPrompts(): PromptInfo[] throws McpError {
+        let out: PromptInfo[] = []
+        let cursor: string = ""
+        while (true) {
+            let r: json.Value = self.call("prompts/list", cursorParam(cursor), "")
+            let items: json.Value = r["prompts"]
+            for (let i: int = 0; i < items.len(); i = i + 1) {
+                let x: json.Value = items[i]
+                out.push(
+                    PromptInfo {
+                        arguments: x["arguments"],
+                        name: x["name"].asString(),
+                        title: x["title"].asString(),
+                        description: x["description"].asString()
+                    }
+                )
+            }
+
+            cursor = r["nextCursor"].asString()
+            if (r["nextCursor"].isNull() || cursor.isEmpty()) {
+                return out
+            }
+        }
+    }
+
+    // A prompt's messages: [{role, content}].
+    fn getPrompt(name: string, args: json.Value): json.Value throws McpError {
+        let r: json.Value =
+            self.call("prompts/get", "\"name\":" + json.encode(name) + ",\"arguments\":" + objectOr(args), name)
+        return r["messages"]
+    }
+
+    // Stop a stdio server: its stdin is closed, then it is signalled if it does
+    // not exit. Returns its exit code (-1 when it had to be killed; 0 over HTTP).
+    fn close(): int {
+        let p: PProc? = self.proc
+        if (p == null) {
+            return 0
+        }
+
+        return sh.stop(p)
+    }
+
+    // One request, its result returned: an error reply throws McpError with the
+    // server's code and message.
+    fn call(
+        method: string,
+        params: string,
+        name: string,
+        args: json.Value = parsed("null")
+    ): json.Value throws McpError {
+        let x: Exchanged = self.exchange(method, params, name, args, true)
+        let doc: json.Value = x.doc
+        if (doc.has("error")) {
+            throw McpError(doc["error"]["message"].asString(), doc["error"]["code"].asInt())
+        }
+
+        if (!doc.has("result")) {
+            throw McpError("mcp: the reply to ${method} is not a JSON-RPC response (HTTP ${x.status})", PROTOCOL)
+        }
+
+        let result: json.Value = doc["result"]
+        let kind: string = result["resultType"].asString()
+        if (!result["resultType"].isNull() && kind != "complete") {
+            if (kind == "input_required") {
+                throw McpError(
+                    "mcp: ${method} needs input from the user, which this client does not provide",
+                    INPUT_REQUIRED
+                )
+            }
+
+            throw McpError("mcp: unknown resultType " + kind, PROTOCOL)
+        }
+
+        return result
+    }
+
+    private fn nextId(): int {
+        let ids: int[] = self.ids
+        ids[0] = ids[0] + 1
+        return ids[0]
+    }
+
+    // Send a request (or a notification, with expectReply false) and read its
+    // reply, over whichever transport this client has.
+    private fn exchange(
+        method: string,
+        params: string,
+        name: string,
+        args: json.Value,
+        expectReply: bool
+    ): Exchanged throws McpError {
+        let id: int = 0
+        let b = StringBuilder()
+        b.append("{\"jsonrpc\":\"2.0\",")
+        if (expectReply) {
+            id = self.nextId()
+            b.append("\"id\":")
+            b.append(id)
+            b.append(",")
+        }
+
+        b.append("\"method\":")
+        b.append(json.encode(method))
+        let meta: string = ""
+        if (!self.legacy) {
+            meta =
+                "\"_meta\":{\"" +
+                META_VERSION +
+                "\":" +
+                json.encode(self.version) +
+                ",\"" +
+                META_CAPS +
+                "\":{},\"" +
+                META_CLIENT +
+                "\":{\"name\":" +
+                json.encode(self.clientName) +
+                ",\"version\":\"0.1.0\"}}"
+        }
+
+        if (!params.isEmpty() || !meta.isEmpty()) {
+            b.append(",\"params\":{")
+            b.append(params)
+            if (!params.isEmpty() && !meta.isEmpty()) {
+                b.append(",")
+            }
+
+            b.append(meta)
+            b.append("}")
+        }
+
+        b.append("}")
+        let line: string = b.toString()
+        if (self.url.isEmpty()) {
+            return self.overStdio(line, id, expectReply)
+        }
+
+        return self.overHttp(line, method, name, args, id, expectReply)
+    }
+
+    private fn overHttp(
+        line: string,
+        method: string,
+        name: string,
+        args: json.Value,
+        id: int,
+        expectReply: bool
+    ): Exchanged throws McpError {
+        let h: string = http.header("", "content-type", "application/json")
+        h = http.header(h, "accept", "application/json, text/event-stream")
+        if (!self.version.isEmpty()) {
+            h = http.header(h, "mcp-protocol-version", self.version)
+        }
+
+        if (self.legacy) {
+            if (!self.session.isEmpty()) {
+                h = http.header(h, "mcp-session-id", self.session)
+            }
+        } else {
+            h = http.header(h, "mcp-method", method)
+            if (!name.isEmpty()) {
+                h = http.header(h, "mcp-name", encodeHeader(name))
+            }
+
+            if (method == "tools/call" && self.schemas.has(name)) {
+                let names: string[] = []
+                let paths: string[] = []
+                let schema: json.Value = parsed(self.schemas.get(name))
+                headerParams(schema, "", names, paths)
+                for (let i: int = 0; i < names.len(); i = i + 1) {
+                    let v: json.Value = valueAt(args, paths[i])
+                    if (!v.isNull()) {
+                        h = http.header(h, "mcp-param-" + names[i], encodeHeader(headerValue(v)))
+                    }
+                }
+            }
+        }
+
+        let r: http.HttpResponse =
+            http.requestWith("POST", self.url, line, h + self.headers, http.HttpOptions { timeoutMs: self.timeoutMs })
+        if (r.statusCode == 0) {
+            throw McpError("mcp: " + r.body, TRANSPORT)
+        }
+
+        if (r.statusCode == 401 || r.statusCode == 403) {
+            throw McpError("mcp: HTTP ${r.statusCode}: " + clip(r.body), r.statusCode)
+        }
+
+        if (!expectReply) {
+            return Exchanged { doc: parsed("null"), headers: r.headers, status: r.statusCode }
+        }
+
+        let doc: json.Value = parsed("null")
+        if (r.contentType.startsWith("text/event-stream")) {
+            doc = fromEvents(r.body, id)
+        } else {
+            doc = parsed(r.body)
+        }
+
+        if (doc.isNull() || !doc.isObject() || (!doc.has("result") && !doc.has("error"))) {
+            if (r.statusCode >= 400) {
+                throw McpError("mcp: HTTP ${r.statusCode}: " + clip(r.body), r.statusCode)
+            }
+
+            throw McpError("mcp: the reply is not JSON-RPC: " + clip(r.body), PROTOCOL)
+        }
+
+        return Exchanged { doc: doc, headers: r.headers, status: r.statusCode }
+    }
+
+    private fn overStdio(line: string, id: int, expectReply: bool): Exchanged throws McpError {
+        let p: PProc? = self.proc
+        if (p == null) {
+            throw McpError("mcp: the client is closed", CLOSED)
+        }
+
+        sh.lock(p)
+        defer sh.unlock(p)
+        if (sh.write(p, line, num.toLong(line.len())) != 0) {
+            throw McpError("mcp: the server's stdin is closed", TRANSPORT)
+        }
+
+        if (!expectReply) {
+            return Exchanged { doc: parsed("null"), headers: "", status: 200 }
+        }
+
+        while (true) {
+            let status: int = 0
+            let got: string = sh.readLine(p, self.timeoutMs, status)
+            if (status == 1) {
+                // The request is abandoned; say so, so the server can stop work on it.
+                let cancel: string =
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":${id}}}"
+                sh.write(p, cancel, num.toLong(cancel.len()))
+                throw McpError("mcp: no reply within ${self.timeoutMs} ms", TIMEOUT)
+            }
+
+            if (status == 2) {
+                throw McpError("mcp: the server closed its stdout", TRANSPORT)
+            }
+
+            let doc: json.Value = parsed(got)
+            if (doc.isObject() && doc.has("id") && doc["id"].asInt() == id && (doc.has("result") || doc.has("error"))) {
+                return Exchanged { doc: doc, headers: "", status: 200 }
+            }
+
+            // Progress, log messages, or a reply to a request given up on.
+        }
+    }
+}
+
+// The JSON-RPC response with this id from an SSE body; notifications before it
+// are skipped.
+fn fromEvents(body: string, id: int): json.Value {
+    foreach (body.replace("\r\n", "\n").split("\n\n") as ev) {
+        let data = StringBuilder()
+        foreach (ev.split("\n") as line) {
+            if (line.startsWith("data:")) {
+                let d: string = line.substring(5, line.len())
+                if (d.startsWith(" ")) {
+                    d = d.substring(1, d.len())
+                }
+
+                if (data.len() > 0) {
+                    data.append("\n")
+                }
+
+                data.append(d)
+            }
+        }
+
+        let doc: json.Value = parsed(data.toString())
+        if (doc.isObject() && doc.has("id") && doc["id"].asInt() == id) {
+            return doc
+        }
+    }
+
+    let none: json.Value = parsed("null")
+    return none
+}
+
+fn newClient(url: string, headers: string, proc: PProc?): Client {
+    return Client {
+        proc: proc,
+        schemas: {},
+        ids: [0],
+        url: url,
+        headers: headers,
+        version: LATEST,
+        session: "",
+        serverName: "",
+        serverVersion: "",
+        instructions: "",
+        capabilities: "{}",
+        clientName: "dex-mcp",
+        timeoutMs: 30000,
+        legacy: false
+    }
+}
+
+// A client of the MCP server at url, its Streamable HTTP endpoint. headers are
+// sent on every request, such as http.header("", "authorization", "Bearer ...").
+fn connectHttp(url: string, headers: string = ""): Client throws McpError {
+    let c: Client = newClient(url, headers, null)
+    return opened(c)
+}
+
+// A client of the MCP server started as argv, over its stdin and stdout. The
+// server's stderr is inherited; errPath "-" discards it, any other path
+// appends it to that file.
+fn connectStdio(argv: string[], errPath: string = ""): Client throws McpError {
+    if (argv.len() == 0) {
+        throw McpError("mcp: no command to start", TRANSPORT)
+    }
+
+    foreach (argv as a) {
+        if (a.contains("\n")) {
+            throw McpError("mcp: an argument contains a newline", TRANSPORT)
+        }
+    }
+
+    let p: PProc? = sh.start(joined(argv, "\n"), errPath)
+    if (p == null) {
+        throw McpError("mcp: cannot start " + argv[0] + ": " + sh.lastError(), TRANSPORT)
+    }
+
+    let c: Client = newClient("", "", p)
+    try {
+        return opened(c)
+    } catch (e: McpError) {
+        c.close()
+        throw e
+    }
+}
+
+// Find out which era the server is from: ask it to describe itself as
+// 2026-07-28 does, and if it does not understand, fall back to the initialize
+// handshake of the revisions before.
+fn opened(c: Client): Client throws McpError {
+    let probe: Client = c.withTimeout(10000)
+    let x: Exchanged = Exchanged { doc: parsed("null"), headers: "", status: 0 }
+    let reached: bool = true
+    try {
+        x = probe.exchange("server/discover", "", "", parsed("null"), true)
+    } catch (e: McpError) {
+        // Older servers: silence on stdio, or a 4xx without a JSON-RPC error
+        // over HTTP. Anything else is a real failure.
+        let silent: bool = e.code == TIMEOUT && c.url.isEmpty()
+        let refused: bool = e.code >= 400 && e.code < 500 && e.code != 401 && e.code != 403
+        if (!silent && !refused) {
+            throw e
+        }
+
+        reached = false
+    }
+
+    if (reached && x.doc.has("error")) {
+        let code: int = x.doc["error"]["code"].asInt()
+        if (code == UNSUPPORTED_VERSION) {
+            let supported: json.Value = x.doc["error"]["data"]["supported"]
+            for (let i: int = 0; i < supported.len(); i = i + 1) {
+                let v: string = supported[i].asString()
+                if (v != c.version && modernVersions().contains(v)) {
+                    c.version = v
+                    return opened(c)
+                }
+            }
+        } else if (code == HEADER_MISMATCH || code == MISSING_CAPABILITY) {
+            throw McpError(x.doc["error"]["message"].asString(), code)
+        }
+    }
+
+    if (reached && x.doc.has("result")) {
+        let r: json.Value = x.doc["result"]
+        let versions: json.Value = r["supportedVersions"]
+        for (let i: int = 0; i < versions.len(); i = i + 1) {
+            if (modernVersions().contains(versions[i].asString())) {
+                c.version = versions[i].asString()
+                c.capabilities = json.encode(r["capabilities"])
+                c.instructions = r["instructions"].asString()
+                c.serverName = r["_meta"][META_SERVER]["name"].asString()
+                c.serverVersion = r["_meta"][META_SERVER]["version"].asString()
+                return c
+            }
+        }
+    }
+
+    return handshake(c)
+}
+
+fn handshake(c: Client): Client throws McpError {
+    c.legacy = true
+    c.version = ""
+    let params: string =
+        "\"protocolVersion\":\"" +
+        LEGACY_LATEST +
+        "\",\"capabilities\":{},\"clientInfo\":{\"name\":" +
+        json.encode(c.clientName) +
+        ",\"version\":\"0.1.0\"}"
+    let x: Exchanged = c.exchange("initialize", params, "", parsed("null"), true)
+    if (x.doc.has("error")) {
+        throw McpError(
+            "mcp: initialize failed: " + x.doc["error"]["message"].asString(),
+            x.doc["error"]["code"].asInt()
+        )
+    }
+
+    let r: json.Value = x.doc["result"]
+    let v: string = r["protocolVersion"].asString()
+    if (!legacyVersions().contains(v)) {
+        throw McpError(
+            "mcp: the server answered initialize with protocol version '" + v + "', which this client does not speak",
+            PROTOCOL
+        )
+    }
+
+    c.version = v
+    c.session = headerOf(x.headers, "mcp-session-id")
+    c.capabilities = json.encode(r["capabilities"])
+    c.instructions = r["instructions"].asString()
+    c.serverName = r["serverInfo"]["name"].asString()
+    c.serverVersion = r["serverInfo"]["version"].asString()
+    c.exchange("notifications/initialized", "", "", parsed("null"), false)
+    return c
+}
+
+// Why a tool's x-mcp-header annotations are invalid, "" when they are not. A
+// client over HTTP must leave such a tool out.
+fn headerAnnotationProblem(schema: json.Value): string {
+    let names: string[] = []
+    let paths: string[] = []
+    headerParams(schema, "", names, paths)
+    let seen: string[] = []
+    for (let i: int = 0; i < names.len(); i = i + 1) {
+        let n: string = names[i]
+        if (n.isEmpty()) {
+            return "an x-mcp-header is empty"
+        }
+
+        for (let k: int = 0; k < n.len(); k = k + 1) {
+            if (!tokenChar(n.substring(k, k + 1))) {
+                return "x-mcp-header '" + n + "' is not an HTTP header name"
+            }
+        }
+
+        if (seen.contains(n.toLower())) {
+            return "x-mcp-header '" + n + "' is used twice"
+        }
+
+        seen.push(n.toLower())
+        let type: string = typeAt(schema, paths[i])
+        if (type != "string" && type != "integer" && type != "boolean") {
+            return "x-mcp-header '" + n + "' is on a property of type '" + type + "'"
+        }
+    }
+
+    return ""
+}
+
+fn typeAt(schema: json.Value, path: string): string {
+    let s: json.Value = schema
+    foreach (path.split(".") as part) {
+        s = s["properties"][part]
+    }
+
+    return s["type"].asString()
+}
+
+fn tokenChar(c: string): bool {
+    let n: int = num.toInt(c.charAt(0))
+    if (n >= 48 && n <= 57 || n >= 65 && n <= 90 || n >= 97 && n <= 122) {
+        return true
+    }
+
+    return "!#$%&'*+-.^_`|~".contains(c)
+}
+
+// Small helpers.
+
+fn cursorParam(cursor: string): string {
+    if (cursor.isEmpty()) {
+        return ""
+    }
+
+    return "\"cursor\":" + json.encode(cursor)
+}
+
+fn objectOr(v: json.Value): string {
+    if (v.isObject()) {
+        return json.encode(v)
+    }
+
+    return "{}"
+}
+
+fn headerOf(headers: string, name: string): string {
+    let want: string = name.toLower()
+    foreach (headers.split("\n") as line) {
+        let at: int = line.indexOf(":")
+        if (at > 0 && line.substring(0, at).trim().toLower() == want) {
+            return line.substring(at + 1, line.len()).trim()
+        }
+    }
+
+    return ""
+}
+
+fn joined(items: string[], sep: string): string {
+    let b = StringBuilder()
+    for (let i: int = 0; i < items.len(); i = i + 1) {
+        if (i > 0) {
+            b.append(sep)
+        }
+
+        b.append(items[i])
+    }
+
+    return b.toString()
+}
+
+// Constant-time comparison, for tokens.
+fn sameText(a: string, b: string): bool {
+    if (a.len() != b.len()) {
+        return false
+    }
+
+    let diff: int = 0
+    for (let i: int = 0; i < a.len(); i = i + 1) {
+        if (a.charAt(i) != b.charAt(i)) {
+            diff = diff + 1
+        }
+    }
+
+    return diff == 0
+}
+
+fn clip(text: string): string {
+    if (text.len() > 300) {
+        return text.substring(0, 300) + "..."
+    }
+
+    return text
+}
+
+fn parsed(text: string): json.Value {
+    let v: json.Value = json.decode(text)
+    return v
+}

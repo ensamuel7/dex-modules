@@ -1,0 +1,449 @@
+// A stand-in for Anthropic's Messages API and OpenAI's chat completions, for
+// llm_test.dx. The x-mock header picks what it does; x-mock-id names the test,
+// so a scenario such as "fail once, then answer" counts per test. Handlers run
+// inline, one at a time, so the counts need no lock.
+//
+//     MOCK_PORT=5690 ./build/mock
+import "http"
+import "json"
+import "os"
+import "str"
+
+let calls: map[string, int] = {}
+let last: string[] = [""]
+
+fn main(): void {
+    let port: int = 5690
+    if (!os.env("MOCK_PORT").isEmpty()) {
+        port = str.toInt(os.env("MOCK_PORT"))
+    }
+
+    http.inline()
+    http.route("POST", "/v1/messages", anthropic)
+    http.route("POST", "/v1/chat/completions", openai)
+    http.route("GET", "/last", lastBody)
+    http.route("GET", "/calls/:id", callCount)
+    http.route("GET", "/health", health)
+    http.listenOn("127.0.0.1", port)
+}
+
+fn health(): http.HttpResponse {
+    return http.response(200, "ok", "text/plain")
+}
+
+fn lastBody(): http.HttpResponse {
+    return http.response(200, last[0], "application/json")
+}
+
+fn callCount(req: http.HttpRequest): http.HttpResponse {
+    return http.response(200, str.fromInt(calls.get(req.params.get("id"))), "text/plain")
+}
+
+fn count(req: http.HttpRequest): int {
+    let id: string = req.headers.get("x-mock-id")
+    calls.set(id, calls.get(id) + 1)
+    last[0] = req.body
+    return calls.get(id)
+}
+
+fn reply(body: string): http.HttpResponse {
+    return http.responseWith(200, body, "application/json", "request-id: req_mock\n")
+}
+
+fn sse(events: string): http.HttpResponse {
+    return http.responseWith(200, events, "text/event-stream", "cache-control: no-cache\n")
+}
+
+fn ev(type: string, data: string): string {
+    return "event: ${type}\ndata: ${data}\n\n"
+}
+
+fn aError(status: int, type: string, message: string, headers: string): http.HttpResponse {
+    let body: json.Value = { type: "error", error: { type: type, message: message }, request_id: "req_err" }
+    return http.responseWith(status, json.encode(body), "application/json", headers)
+}
+
+// Anthropic.
+
+fn anthropic(req: http.HttpRequest): http.HttpResponse {
+    let n: int = count(req)
+    if (!req.headers.has("x-api-key") && !req.headers.has("authorization")) {
+        return aError(401, "authentication_error", "invalid x-api-key", "")
+    }
+
+    if (req.headers.get("anthropic-version").isEmpty()) {
+        return aError(400, "invalid_request_error", "anthropic-version header is required", "")
+    }
+
+    let body: json.Value = json.decode(req.body)
+    if (body.isNull()) {
+        return aError(400, "invalid_request_error", "body is not JSON", "")
+    }
+
+    let mode: string = req.headers.get("x-mock")
+    let streaming: bool = body["stream"].asBool()
+    if (mode == "overloaded-once" && n == 1) {
+        return aError(529, "overloaded_error", "Overloaded", "")
+    }
+
+    if (mode == "ratelimit-once" && n == 1) {
+        return aError(429, "rate_limit_error", "slow down", "retry-after: 1\n")
+    }
+
+    if (mode == "always529") {
+        return aError(529, "overloaded_error", "Overloaded", "")
+    }
+
+    if (mode == "no-retry") {
+        return aError(503, "api_error", "do not retry this", "x-should-retry: false\n")
+    }
+
+    if (mode == "bad") {
+        return aError(400, "invalid_request_error", "messages: roles must alternate", "")
+    }
+
+    if (mode == "malformed") {
+        return reply("this is not json")
+    }
+
+    if (streaming) {
+        return anthropicStream(mode, n, body)
+    }
+
+    if (mode == "refusal") {
+        return reply(
+            message(
+                "[]",
+                "refusal",
+                ",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"declined\"}"
+            )
+        )
+    }
+
+    if (mode == "pause" && n == 1) {
+        return reply(
+            message(
+                "[{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{\"query\":\"x\"}}]",
+                "pause_turn",
+                ""
+            )
+        )
+    }
+
+    if (mode == "loop") {
+        return reply(message(toolUse("toolu_" + str.fromInt(n), "Paris"), "tool_use", ""))
+    }
+
+    if (mode == "tool") {
+        let result: string = lastToolResult(body)
+        if (!result.isEmpty()) {
+            return reply(message(textBlock("Weather: " + result), "end_turn", ""))
+        }
+
+        let blocks: string = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig-abc\"}," + toolUse(
+            "toolu_1",
+            "Paris"
+        ).substring(1, toolUse("toolu_1", "Paris").len())
+        return reply(message(blocks, "tool_use", ""))
+    }
+
+    if (mode == "echo-system") {
+        return reply(message(textBlock(body["system"].asString()), "end_turn", ""))
+    }
+
+    return reply(message(textBlock("Hello from mock"), "end_turn", ""))
+}
+
+fn message(content: string, stop: string, extra: string): string {
+    return "{\"id\":\"msg_mock\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":" +
+        content +
+        ",\"stop_reason\":\"" +
+        stop +
+        "\"" +
+        extra +
+        ",\"usage\":{\"input_tokens\":12,\"output_tokens\":7,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":2}}"
+}
+
+fn textBlock(text: string): string {
+    return "[{\"type\":\"text\",\"text\":" + json.encode(text) + "}]"
+}
+
+fn toolUse(id: string, city: string): string {
+    return "[{\"type\":\"tool_use\",\"id\":\"" +
+        id +
+        "\",\"name\":\"get_weather\",\"input\":{\"city\":\"" +
+        city +
+        "\"}}]"
+}
+
+// The content of the last tool_result the request carries, "" when it has none.
+fn lastToolResult(body: json.Value): string {
+    let msgs: json.Value = body["messages"]
+    let m: json.Value = msgs[msgs.len() - 1]
+    let content: json.Value = m["content"]
+    for (let i: int = 0; i < content.len(); i = i + 1) {
+        if (content[i]["type"].asString() == "tool_result") {
+            let r: string = content[i]["content"].asString()
+            if (content[i]["is_error"].asBool()) {
+                return "error: " + r
+            }
+
+            return r
+        }
+    }
+
+    return ""
+}
+
+fn startEvent(): string {
+    return ev(
+        "message_start",
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_stream\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":20,\"output_tokens\":1,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":0}}}"
+    )
+}
+
+fn textEvents(index: int, pieces: string[]): string {
+    let b = StringBuilder()
+    b.append(
+        ev(
+            "content_block_start",
+            "{\"type\":\"content_block_start\",\"index\":${index},\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"
+        )
+    )
+    b.append(ev("ping", "{\"type\":\"ping\"}"))
+    foreach (pieces as p) {
+        let d: json.Value = { type: "content_block_delta", index: index, delta: { type: "text_delta", text: p } }
+        b.append(ev("content_block_delta", json.encode(d)))
+    }
+
+    b.append(ev("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":${index}}"))
+    return b.toString()
+}
+
+fn stopEvents(reason: string): string {
+    return ev(
+        "message_delta",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
+        reason +
+        "\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":15}}"
+    ) +
+        ev("message_stop", "{\"type\":\"message_stop\"}")
+}
+
+fn anthropicStream(mode: string, n: int, body: json.Value): http.HttpResponse {
+    let hello: string[] = ["Hel", "lo ", "from ", "the ", "stream"]
+    if (mode == "error-early" && n == 1) {
+        return sse(
+            startEvent() +
+            ev("error", "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}")
+        )
+    }
+
+    if (mode == "error-mid") {
+        return sse(
+            startEvent() +
+            ev(
+                "content_block_start",
+                "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"
+            ) +
+            ev(
+                "content_block_delta",
+                "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}"
+            ) +
+            ev("error", "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}")
+        )
+    }
+
+    if (mode == "cut") {
+        return sse(
+            startEvent() +
+            ev(
+                "content_block_start",
+                "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"
+            ) +
+            ev(
+                "content_block_delta",
+                "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cut off\"}}"
+            )
+        )
+    }
+
+    if (mode == "badjson") {
+        return sse(
+            startEvent() +
+            ev(
+                "content_block_start",
+                "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_x\",\"name\":\"get_weather\",\"input\":{}}}"
+            ) +
+            ev(
+                "content_block_delta",
+                "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\": \\\"Par\"}}"
+            ) +
+            ev("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}") +
+            stopEvents("tool_use")
+        )
+    }
+
+    if (mode == "tool") {
+        let result: string = lastToolResult(body)
+        if (!result.isEmpty()) {
+            return sse(startEvent() + textEvents(0, ["Weather: ", result]) + stopEvents("end_turn"))
+        }
+
+        let b = StringBuilder()
+        b.append(startEvent())
+        b.append(
+            ev(
+                "content_block_start",
+                "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}"
+            )
+        )
+        b.append(
+            ev(
+                "content_block_delta",
+                "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Need the \"}}"
+            )
+        )
+        b.append(
+            ev(
+                "content_block_delta",
+                "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"weather.\"}}"
+            )
+        )
+        b.append(
+            ev(
+                "content_block_delta",
+                "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-\"}}"
+            )
+        )
+        b.append(
+            ev(
+                "content_block_delta",
+                "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"xyz\"}}"
+            )
+        )
+        b.append(ev("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"))
+        b.append(textEvents(1, ["Let me ", "check."]))
+        b.append(
+            ev(
+                "content_block_start",
+                "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s\",\"name\":\"get_weather\",\"input\":{}}}"
+            )
+        )
+        foreach (["{\"ci", "ty\": \"Pa", "ris\"}"] as p) {
+            let d: json.Value =
+                { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: p } }
+            b.append(ev("content_block_delta", json.encode(d)))
+        }
+
+        b.append(ev("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":2}"))
+        b.append(stopEvents("tool_use"))
+        return sse(b.toString())
+    }
+
+    return sse(startEvent() + textEvents(0, hello) + stopEvents("end_turn"))
+}
+
+// OpenAI.
+
+fn oError(status: int, message: string, code: string): http.HttpResponse {
+    let body: json.Value = { error: { message: message, type: "invalid_request_error", code: code } }
+    return http.responseWith(status, json.encode(body), "application/json", "")
+}
+
+fn openai(req: http.HttpRequest): http.HttpResponse {
+    let n: int = count(req)
+    let mode: string = req.headers.get("x-mock")
+    if (mode != "noauth" && !req.headers.has("authorization")) {
+        return oError(401, "Incorrect API key provided", "invalid_api_key")
+    }
+
+    if (mode == "overloaded-once" && n == 1) {
+        return oError(503, "busy", "server_busy")
+    }
+
+    let body: json.Value = json.decode(req.body)
+    let msgs: json.Value = body["messages"]
+    let lastMsg: json.Value = msgs[msgs.len() - 1]
+    let toolDone: bool = lastMsg["role"].asString() == "tool"
+    if (body["stream"].asBool()) {
+        return openaiStream(mode, toolDone)
+    }
+
+    if (mode == "tool" && !toolDone) {
+        return reply(
+            choice(
+                "{\"role\":\"assistant\",\"content\":null,\"refusal\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]}",
+                "tool_calls"
+            )
+        )
+    }
+
+    if (mode == "tool") {
+        let m: json.Value = { role: "assistant", content: "Weather: " + lastMsg["content"].asString() }
+        return reply(choice(json.encode(m), "stop"))
+    }
+
+    return reply(choice("{\"role\":\"assistant\",\"content\":\"Hello from mock\",\"refusal\":null}", "stop"))
+}
+
+fn choice(message: string, finish: string): string {
+    return "{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"model\":\"gpt-mock\",\"choices\":[{\"index\":0,\"message\":" +
+        message +
+        ",\"finish_reason\":\"" +
+        finish +
+        "\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":6,\"total_tokens\":17,\"prompt_tokens_details\":{\"cached_tokens\":4}}}"
+}
+
+fn chunk(delta: string, finish: string): string {
+    let f: string = "null"
+    if (!finish.isEmpty()) {
+        f = "\"" + finish + "\""
+    }
+
+    return "data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-mock\",\"choices\":[{\"index\":0,\"delta\":" +
+        delta +
+        ",\"finish_reason\":" +
+        f +
+        "}]}\n\n"
+}
+
+fn openaiStream(mode: string, toolDone: bool): http.HttpResponse {
+    let b = StringBuilder()
+    let usage: string =
+        "data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-mock\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n"
+    if (mode == "tool" && !toolDone) {
+        b.append(chunk("{\"role\":\"assistant\",\"content\":null}", ""))
+        b.append(
+            chunk(
+                "{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}",
+                ""
+            )
+        )
+        b.append(
+            chunk(
+                "{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\"}}]}",
+                ""
+            )
+        )
+        b.append(chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\"}}]}", ""))
+        b.append(chunk("{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"UTC\\\"}\"}}]}", ""))
+        b.append(chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Paris\\\"}\"}}]}", ""))
+        b.append(chunk("{}", "tool_calls"))
+        b.append(usage)
+        b.append("data: [DONE]\n\n")
+        return sse(b.toString())
+    }
+
+    b.append(chunk("{\"role\":\"assistant\",\"content\":\"\"}", ""))
+    b.append(chunk("{\"reasoning_content\":\"thinking...\"}", ""))
+    foreach (["Hello ", "from ", "the ", "stream"] as p) {
+        let d: json.Value = { content: p }
+        b.append(chunk(json.encode(d), ""))
+    }
+
+    b.append(chunk("{}", "stop"))
+    b.append(usage)
+    b.append("data: [DONE]\n\n")
+    return sse(b.toString())
+}

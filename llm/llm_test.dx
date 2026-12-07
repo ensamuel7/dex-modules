@@ -1,0 +1,518 @@
+// llm's tests. The bodies and helpers need nothing; the rest talks to
+// testdata/mock.dx, which test.sh starts. LLM_ONLY=<group> runs one group.
+//
+//     ./test.sh
+import "fmt"
+import "http"
+import "json"
+import "os"
+import "str"
+import "time"
+import "github.com/ensamuel7/dex-modules/llm"
+
+let base: string = "http://127.0.0.1:5690"
+let run: string = ""
+
+fn main(): void {
+    if (!os.env("LLM_MOCK").isEmpty()) {
+        base = os.env("LLM_MOCK")
+    }
+
+    run = str.fromLong(time.nowNs())
+    let only: string = os.env("LLM_ONLY")
+    let groups: string[] = ["bodies", "helpers", "send", "tools", "retries", "streaming", "openai"]
+    foreach (groups as g) {
+        if (!only.isEmpty() && only != g) {
+            continue
+        }
+
+        let started: long = time.now()
+        try {
+            group(g)
+        } catch (e: Exception) {
+            fmt.println("FAIL ${g}: ${e.message}")
+            os.exit(1)
+        }
+
+        fmt.println("ok   ${g} (${time.now() - started} ms)")
+    }
+}
+
+fn group(g: string): void throws llm.LlmError {
+    if (g == "bodies") {
+        bodies()
+    } else if (g == "helpers") {
+        helpers()
+    } else if (g == "send") {
+        sending()
+    } else if (g == "tools") {
+        tools()
+    } else if (g == "retries") {
+        retries()
+    } else if (g == "streaming") {
+        streaming()
+    } else if (g == "openai") {
+        openaiGroup()
+    }
+}
+
+// Against the mock.
+
+fn mockA(mode: string, id: string): llm.Client {
+    return llm.anthropic("test-key")
+        .withBaseUrl(base)
+        .withHeader("x-mock", mode)
+        .withHeader("x-mock-id", run + id)
+}
+
+fn mockO(mode: string, id: string): llm.Client {
+    return llm.compatible(base + "/v1", "test-key")
+        .withModel("gpt-mock")
+        .withHeader("x-mock", mode)
+        .withHeader("x-mock-id", run + id)
+}
+
+fn calls(id: string): int {
+    return str.toInt(http.get(base + "/calls/" + run + id).body)
+}
+
+fn lastSent(): json.Value {
+    return jv(http.get(base + "/last").body)
+}
+
+fn hi(): llm.Request {
+    return llm.request().user("hi")
+}
+
+fn weatherSchema(): json.Value {
+    let s: json.Value = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+    return s
+}
+
+fn expectCode(f: fn(): void, code: int, what: string): string {
+    try {
+        f()
+    } catch (e: llm.LlmError) {
+        if (e.code != code) {
+            fmt.println("${what}: expected code ${code}, got ${e.code}: ${e.message}")
+            assert(false)
+        }
+
+        return e.message
+    }
+
+    fmt.println("${what}: expected an LlmError ${code}")
+    assert(false)
+    return ""
+}
+
+// Request bodies.
+
+fn bodies(): void throws llm.LlmError {
+    let c: llm.Client = llm.anthropic("k")
+    let plain: json.Value = jv(c.body(hi(), false))
+    assert(plain["model"].asString() == "claude-opus-5-5")
+    assert(plain["max_tokens"].asInt() == 16000)
+    assert(plain["fallbacks"].asString() == "default")
+    assert(!plain.has("thinking") && !plain.has("output_config") && !plain.has("stream") && !plain.has("system"))
+    assert(plain["messages"][0]["content"][0]["text"].asString() == "hi")
+
+    // Streaming leaves room for a long reply; a set max wins either way.
+    assert(jv(c.body(hi(), true))["max_tokens"].asInt() == 64000)
+    assert(jv(c.body(hi(), true))["stream"].asBool())
+    assert(jv(c.body(hi().maxTokens(300), true))["max_tokens"].asInt() == 300)
+
+    // Fallbacks only where the model takes them, and not when turned off.
+    assert(!jv(c.withModel("claude-haiku-5-5").body(hi(), false)).has("fallbacks"))
+    assert(!jv(c.noFallback().body(hi(), false)).has("fallbacks"))
+
+    let full: llm.Request = hi()
+        .system("be brief")
+        .tool("get_weather", "Weather for a city", weatherSchema())
+        .strictTool("get_time", "Time", { type: "object", properties: {}, additionalProperties: false })
+        .toolChoice("auto")
+        .effort("high")
+        .showThinking()
+        .structured({ type: "object", properties: { answer: { type: "string" } } })
+        .stopAt("END")
+        .cache()
+        .option("metadata", { user_id: "u1" })
+    let b: json.Value = jv(c.body(full, false))
+    assert(b["system"].asString() == "be brief")
+    assert(b["tools"].len() == 2)
+    assert(b["tools"][0]["input_schema"]["required"][0].asString() == "city")
+    assert(!b["tools"][0].has("strict") && b["tools"][1]["strict"].asBool())
+    assert(b["tool_choice"]["type"].asString() == "auto")
+    assert(b["thinking"]["type"].asString() == "adaptive" && b["thinking"]["display"].asString() == "summarized")
+    assert(b["output_config"]["effort"].asString() == "high")
+    assert(b["output_config"]["format"]["type"].asString() == "json_schema")
+    assert(b["stop_sequences"][0].asString() == "END")
+    assert(b["cache_control"]["type"].asString() == "ephemeral")
+    assert(b["metadata"]["user_id"].asString() == "u1")
+
+    // Every method leaves the request it was called on as it was.
+    let shared: llm.Request = llm.request().system("s")
+    let a1: llm.Request = shared.user("one")
+    let a2: llm.Request = shared.user("two").user("three")
+    assert(shared.messageCount() == 0 && a1.messageCount() == 1 && a2.messageCount() == 2)
+
+    // Tool results, and the text after them, are one user message, results first.
+    let reply: llm.Response =
+        llm.parseAnthropic(
+            "{\"type\":\"message\",\"id\":\"m\",\"model\":\"x\",\"stop_reason\":\"tool_use\",\"usage\":{}," +
+            "\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"SIG\"}," +
+            "{\"type\":\"text\",\"text\":\"checking\"}," +
+            "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"a\",\"input\":{\"x\":1}}," +
+            "{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"b\",\"input\":{}}]}"
+        )
+    assert(reply.calls.len() == 2 && reply.calls[0].arg("x").asInt() == 1 && reply.text == "checking")
+    let conv: llm.Request = hi()
+        .assistant(reply)
+        .toolResult("t1", "one")
+        .toolError("t2", "broke")
+        .user("and?")
+    let m: json.Value = jv(c.body(conv, false))["messages"]
+    assert(m.len() == 3)
+    assert(m[1]["role"].asString() == "assistant")
+    assert(m[1]["content"][0]["signature"].asString() == "SIG")
+    assert(m[1]["content"].len() == 4)
+    assert(m[2]["role"].asString() == "user" && m[2]["content"].len() == 3)
+    assert(m[2]["content"][0]["tool_use_id"].asString() == "t1" && !m[2]["content"][0].has("is_error"))
+    assert(m[2]["content"][1]["is_error"].asBool())
+    assert(m[2]["content"][2]["text"].asString() == "and?")
+
+    // User blocks pass through in the provider's own shape.
+    let img: json.Value = [
+        { type: "image", source: { type: "url", url: "https://example.com/a.png" } },
+        { type: "text", text: "what is it?" }
+    ]
+    let withImg: json.Value = jv(c.body(llm.request().userBlocks(img), false))["messages"][0]["content"]
+    assert(withImg.len() == 2 && withImg[0]["source"]["url"].asString() == "https://example.com/a.png")
+
+    // A reply from one provider replays into the other's shape.
+    let o: llm.Client = llm.openai("k").withModel("gpt-5")
+    let om: json.Value = jv(o.body(conv, false))["messages"]
+    assert(om[1]["role"].asString() == "assistant" && om[1]["content"].asString() == "checking")
+    assert(om[1]["tool_calls"][0]["function"]["arguments"].asString() == "{\"x\":1}")
+    assert(om[2]["role"].asString() == "tool" && om[2]["tool_call_id"].asString() == "t1")
+    assert(om[4]["content"].asString() == "and?")
+    let fromOpenai: llm.Response =
+        llm.parseOpenai(
+            "{\"id\":\"c\",\"model\":\"g\",\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}"
+        )
+    assert(fromOpenai.stopReason == "tool_use" && fromOpenai.calls[0].arg("city").asString() == "Oslo")
+    let back: json.Value = jv(c.body(hi().assistant(fromOpenai), false))["messages"][1]["content"]
+    assert(back.len() == 1 && back[0]["type"].asString() == "tool_use" && back[0]["input"]["city"].asString() == "Oslo")
+    // Sent back to OpenAI it is the message as it came, less what servers add.
+    let same: json.Value = jv(o.body(hi().assistant(fromOpenai), false))["messages"][1]
+    assert(!same.has("refusal") && same["tool_calls"][0]["id"].asString() == "call_1")
+
+    // OpenAI bodies.
+    let ob: json.Value = jv(o.body(full.maxTokens(50).effort("xhigh"), true))
+    assert(ob["max_completion_tokens"].asInt() == 50 && !ob.has("max_tokens"))
+    assert(ob["reasoning_effort"].asString() == "high")
+    assert(ob["response_format"]["json_schema"]["schema"]["type"].asString() == "object")
+    assert(ob["messages"][0]["role"].asString() == "system")
+    assert(ob["tools"][0]["function"]["parameters"]["required"][0].asString() == "city")
+    assert(ob["stream_options"]["include_usage"].asBool())
+    let local: json.Value = jv(llm.ollama().withModel("qwen3").body(hi().maxTokens(50), false))
+    assert(local["max_tokens"].asInt() == 50 && !local.has("max_completion_tokens") && !local.has("stream"))
+}
+
+fn helpers(): void {
+    let h: string = "Content-Type: application/json\nRetry-After: 2\nx-should-retry: true\n"
+    assert(llm.headerOf(h, "retry-after") == "2")
+    assert(llm.headerOf(h, "CONTENT-TYPE") == "application/json")
+    assert(llm.headerOf(h, "missing") == "")
+    assert(llm.retryDelay(h, 0) == 2000)
+    assert(llm.retryDelay("retry-after-ms: 150\nretry-after: 9\n", 3) == 150)
+    assert(llm.retryDelay("retry-after: 0.5\n", 0) == 500)
+    assert(llm.retryDelay("retry-after: 3600\n", 0) == 60000)
+    for (let i: int = 0; i < 50; i = i + 1) {
+        let d0: int = llm.retryDelay("", 0)
+        let d9: int = llm.retryDelay("", 9)
+        assert(d0 >= 375 && d0 <= 625)
+        assert(d9 >= 6000 && d9 <= 10000)
+    }
+
+    assert(llm.retryableStatus(529) && llm.retryableStatus(429) && llm.retryableStatus(0))
+    assert(!llm.retryableStatus(400) && !llm.retryableStatus(401) && !llm.retryableStatus(404))
+
+    let obj: json.Value = { type: "text", text: "", extra: 1 }
+    assert(
+        llm.withFields(obj, ["text", "citations"], ["\"hi\"", "[]"]) ==
+        "{\"type\":\"text\",\"text\":\"hi\",\"extra\":1,\"citations\":[]}"
+    )
+    assert(llm.fallsBack("claude-opus-5-5") && !llm.fallsBack("claude-haiku-4-5"))
+}
+
+fn sending(): void throws llm.LlmError {
+    let r: llm.Response = mockA("text", "s1").send(hi())
+    assert(r.text == "Hello from mock" && r.stopReason == "end_turn" && r.id == "msg_mock")
+    assert(r.usage.input == 12 && r.usage.output == 7 && r.usage.cacheRead == 3 && r.usage.cacheWrite == 2)
+    assert(!r.refused() && !r.wantsTools())
+    assert(lastSent()["model"].asString() == "claude-opus-5-5")
+
+    let sys: llm.Response = mockA("echo-system", "s2").send(hi().system("{\"answer\":42}"))
+    assert(sys.parsed()["answer"].asInt() == 42)
+
+    let refused: llm.Response = mockA("refusal", "s3").send(hi())
+    assert(refused.refused() && refused.refusalCategory == "cyber" && refused.text.isEmpty())
+
+    // A bearer token instead of a key.
+    let tok: llm.Response = llm.anthropic("")
+        .withAuthToken("tkn")
+        .withBaseUrl(base)
+        .withHeader("x-mock-id", run + "s4")
+        .send(hi())
+    assert(tok.text == "Hello from mock")
+
+    // No credentials: the provider's error, with its type and request id.
+    let msg: string = expectCode(fn(): void {
+        llm.anthropic("")
+            .withBaseUrl(base)
+            .withHeader("x-mock-id", run + "s5")
+            .send(hi())
+    }, 401, "no key")
+    assert(msg.contains("authentication_error") && msg.contains("req_err"))
+    assert(calls("s5") == 1)
+
+    expectCode(fn(): void {
+        mockA("malformed", "s6").send(hi())
+    }, llm.PARSE, "malformed")
+}
+
+fn tools(): void throws llm.LlmError {
+    let req: llm.Request = hi().tool("get_weather", "Weather for a city", weatherSchema())
+    let seen: string[] = []
+    let done: llm.Run = mockA("tool", "t1").run(req, fn(call: llm.ToolCall): string {
+        seen.push(call.name + ":" + call.arg("city").asString())
+        return "Sunny in " + call.arg("city").asString()
+    })
+    assert(done.turns == 2)
+    assert(seen.len() == 1 && seen[0] == "get_weather:Paris")
+    assert(done.response.text == "Weather: Sunny in Paris")
+    // The whole conversation, the final reply included, ready for the next turn.
+    assert(done.request.messageCount() == 4)
+    // The thinking block went back exactly as it came.
+    let sent: json.Value = lastSent()["messages"]
+    assert(sent[1]["content"][0]["type"].asString() == "thinking")
+    assert(sent[1]["content"][0]["signature"].asString() == "sig-abc")
+    assert(sent[2]["content"][0]["tool_use_id"].asString() == "toolu_1")
+
+    // A handler that throws becomes a failed call the model sees.
+    let failed: llm.Run = mockA("tool", "t2").run(req, fn(call: llm.ToolCall): string {
+        throw llm.LlmError("boom", 0)
+    })
+    assert(failed.response.text == "Weather: error: boom")
+
+    // A model that never stops asking ends the loop.
+    let msg: string = expectCode(fn(): void {
+        mockA("loop", "t3").run(req, fn(call: llm.ToolCall): string {
+            return "again"
+        }, 3)
+    }, llm.TURNS, "loop")
+    assert(calls("t3") == 3 && msg.contains("3 turns"))
+
+    // pause_turn: the request goes back as it is to let the model carry on.
+    let paused: llm.Run = mockA("pause", "t4").run(req, fn(call: llm.ToolCall): string {
+        return "unused"
+    })
+    assert(paused.turns == 2 && paused.response.text == "Hello from mock")
+}
+
+fn retries(): void throws llm.LlmError {
+    let r: llm.Response = mockA("overloaded-once", "r1").send(hi())
+    assert(r.text == "Hello from mock" && calls("r1") == 2)
+
+    let t0: long = time.now()
+    mockA("ratelimit-once", "r2").send(hi())
+    assert(time.now() - t0 >= 950 && calls("r2") == 2)
+
+    let msg: string = expectCode(fn(): void {
+        mockA("always529", "r3").send(hi())
+    }, 529, "always 529")
+    assert(calls("r3") == 3 && msg.contains("overloaded_error"))
+
+    expectCode(fn(): void {
+        mockA("always529", "r4")
+            .withRetries(0)
+            .send(hi())
+    }, 529, "no retries")
+    assert(calls("r4") == 1)
+
+    expectCode(fn(): void {
+        mockA("bad", "r5").send(hi())
+    }, 400, "bad request")
+    assert(calls("r5") == 1)
+
+    expectCode(fn(): void {
+        mockA("no-retry", "r6").send(hi())
+    }, 503, "x-should-retry: false")
+    assert(calls("r6") == 1)
+
+    // Nothing listening: a transport error, after the retries.
+    expectCode(fn(): void {
+        llm.anthropic("k")
+            .withBaseUrl("http://127.0.0.1:1")
+            .withRetries(1)
+            .send(hi())
+    }, llm.TRANSPORT, "refused")
+}
+
+fn streaming(): void throws llm.LlmError {
+    let texts: string[] = []
+    let r: llm.Response = mockA("text", "x1").stream(hi(), fn(e: llm.StreamEvent): bool {
+        if (e.kind == llm.TEXT) {
+            texts.push(e.text)
+        }
+
+        return true
+    })
+    assert(texts.len() == 5 && r.text == "Hello from the stream")
+    assert(r.stopReason == "end_turn" && r.id == "msg_stream")
+    assert(r.usage.input == 20 && r.usage.output == 15 && r.usage.cacheRead == 5)
+    assert(lastSent()["stream"].asBool())
+
+    // Thinking, text and a tool call whose input arrives split mid-token.
+    let kinds: int[] = []
+    let inputs: string[] = []
+    let called: string[] = []
+    let req: llm.Request = hi()
+        .tool("get_weather", "Weather", weatherSchema())
+        .showThinking()
+    let t: llm.Response = mockA("tool", "x2").stream(req, fn(e: llm.StreamEvent): bool {
+        kinds.push(e.kind)
+        if (e.kind == llm.TOOL_INPUT) {
+            inputs.push(e.text)
+            assert(e.name == "get_weather" && e.id == "toolu_s")
+        }
+
+        if (e.kind == llm.TOOL_CALL) {
+            called.push(e.call.arg("city").asString())
+        }
+
+        return true
+    })
+    assert(kinds.contains(llm.THINKING) && kinds.contains(llm.TEXT))
+    assert(inputs.len() == 3 && called.len() == 1 && called[0] == "Paris")
+    assert(t.thinking == "Need the weather." && t.text == "Let me check.")
+    assert(t.wantsTools() && t.calls[0].id == "toolu_s" && t.calls[0].arg("city").asString() == "Paris")
+    let content: json.Value = jv(t.content)
+    assert(content.len() == 3)
+    assert(content[0]["signature"].asString() == "sig-xyz" && content[0]["thinking"].asString() == "Need the weather.")
+    assert(content[2]["input"]["city"].asString() == "Paris")
+
+    // The assembled reply replays like any other.
+    let next: llm.Response =
+        mockA("tool", "x2").stream(req.assistant(t).toolResult("toolu_s", "Sunny"), fn(e: llm.StreamEvent): bool {
+        return true
+    })
+    assert(next.text == "Weather: Sunny")
+    assert(lastSent()["messages"][1]["content"][0]["signature"].asString() == "sig-xyz")
+
+    // An error before anything was handed over is retried.
+    let early: llm.Response = mockA("error-early", "x3").stream(hi(), fn(e: llm.StreamEvent): bool {
+        return true
+    })
+    assert(early.text == "Hello from the stream" && calls("x3") == 2)
+
+    // After something was handed over it is not: those events cannot be taken back.
+    let got: string[] = []
+    let msg: string = expectCode(fn(): void {
+        mockA("error-mid", "x4").stream(hi(), fn(e: llm.StreamEvent): bool {
+            got.push(e.text)
+            return true
+        })
+    }, 529, "error mid-stream")
+    assert(got.len() == 1 && got[0] == "partial" && calls("x4") == 1 && msg.contains("overloaded_error"))
+
+    // A stream that ends before message_stop is an error, not a short reply.
+    expectCode(fn(): void {
+        mockA("cut", "x5").withRetries(0).stream(hi(), fn(e: llm.StreamEvent): bool {
+            return true
+        })
+    }, llm.STREAM, "cut")
+
+    // So is tool input that never became valid JSON.
+    expectCode(fn(): void {
+        mockA("badjson", "x6").stream(hi(), fn(e: llm.StreamEvent): bool {
+            return true
+        })
+    }, llm.STREAM, "bad tool json")
+
+    // Returning false stops the stream; the reply says so.
+    let n: int[] = [0]
+    let stopped: llm.Response = mockA("text", "x7").stream(hi(), fn(e: llm.StreamEvent): bool {
+        n[0] = n[0] + 1
+        return n[0] < 2
+    })
+    assert(n[0] == 2 && stopped.stopReason == "aborted")
+
+    // HTTP errors before the stream retry like send.
+    let again: llm.Response = mockA("overloaded-once", "x8").stream(hi(), fn(e: llm.StreamEvent): bool {
+        return true
+    })
+    assert(again.text == "Hello from the stream" && calls("x8") == 2)
+}
+
+fn openaiGroup(): void throws llm.LlmError {
+    let r: llm.Response = mockO("text", "o1").send(hi())
+    assert(r.text == "Hello from mock" && r.stopReason == "end_turn" && r.provider == llm.OPENAI)
+    assert(r.usage.input == 11 && r.usage.output == 6 && r.usage.cacheRead == 4)
+
+    let req: llm.Request = hi().tool("get_weather", "Weather", weatherSchema())
+    let done: llm.Run = mockO("tool", "o2").run(req, fn(call: llm.ToolCall): string {
+        return "Sunny in " + call.arg("city").asString()
+    })
+    assert(done.turns == 2 && done.response.text == "Weather: Sunny in Paris")
+    let sent: json.Value = lastSent()["messages"]
+    assert(sent[1]["tool_calls"][0]["id"].asString() == "call_1" && !sent[1].has("refusal"))
+    assert(sent[2]["role"].asString() == "tool" && sent[2]["content"].asString() == "Sunny in Paris")
+
+    // Streaming: reasoning, text, and usage from the last chunk.
+    let kinds: int[] = []
+    let s: llm.Response = mockO("text", "o3").stream(hi(), fn(e: llm.StreamEvent): bool {
+        kinds.push(e.kind)
+        return true
+    })
+    assert(s.text == "Hello from the stream" && s.thinking == "thinking..." && kinds.contains(llm.THINKING))
+    assert(s.usage.input == 9 && s.usage.output == 5 && s.stopReason == "end_turn")
+
+    // Two tool calls streamed side by side, their arguments interleaved.
+    let pieces: int[] = [0]
+    let p: llm.Response = mockO("tool", "o4").stream(req, fn(e: llm.StreamEvent): bool {
+        if (e.kind == llm.TOOL_INPUT) {
+            pieces[0] = pieces[0] + 1
+        }
+
+        return true
+    })
+    assert(pieces[0] == 4 && p.calls.len() == 2 && p.wantsTools())
+    assert(p.calls[0].id == "call_a" && p.calls[0].arg("city").asString() == "Paris")
+    assert(p.calls[1].name == "get_time" && p.calls[1].arg("tz").asString() == "UTC")
+
+    let msg: string = expectCode(fn(): void {
+        llm.compatible(base + "/v1", "")
+            .withModel("m")
+            .withHeader("x-mock-id", run + "o5")
+            .send(hi())
+    }, 401, "no key")
+    assert(msg.contains("invalid_api_key") && msg.contains("Incorrect API key"))
+
+    // A server without keys, such as Ollama.
+    let local: llm.Response = llm.compatible(base + "/v1", "")
+        .withModel("m")
+        .withHeader("x-mock", "noauth")
+        .withHeader("x-mock-id", run + "o6")
+        .send(hi())
+    assert(local.text == "Hello from mock")
+
+    let busy: llm.Response = mockO("overloaded-once", "o7").send(hi())
+    assert(busy.text == "Hello from mock" && calls("o7") == 2)
+}
+
+fn jv(text: string): json.Value {
+    let v: json.Value = json.decode(text)
+    return v
+}

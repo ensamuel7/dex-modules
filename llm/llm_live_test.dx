@@ -1,0 +1,87 @@
+// llm against real models, for each provider this machine can reach:
+// Anthropic when ANTHROPIC_API_KEY is set, OpenAI when OPENAI_API_KEY is set,
+// Ollama when it answers on localhost:11434 (OLLAMA_MODEL, default qwen3:4b).
+// Each costs a few short calls; a provider that is not there is skipped.
+//
+//     dex run llm_live_test.dx
+import "fmt"
+import "http"
+import "os"
+import "github.com/ensamuel7/dex-modules/llm"
+
+fn main(): void {
+    let ran: int = 0
+    if (!os.env("ANTHROPIC_API_KEY").isEmpty()) {
+        live(
+            "anthropic",
+            llm.anthropic(os.env("ANTHROPIC_API_KEY")).withModel(envOr("ANTHROPIC_MODEL", "claude-haiku-5-5"))
+        )
+        ran = ran + 1
+    }
+
+    if (!os.env("OPENAI_API_KEY").isEmpty()) {
+        live("openai", llm.openai(os.env("OPENAI_API_KEY")).withModel(envOr("OPENAI_MODEL", "gpt-5-mini")))
+        ran = ran + 1
+    }
+
+    let probe: http.HttpResponse =
+        http.requestWith("GET", "http://localhost:11434/api/tags", "", "", http.HttpOptions { timeoutMs: 2000 })
+    if (probe.statusCode == 200) {
+        live("ollama", llm.ollama().withModel(envOr("OLLAMA_MODEL", "qwen3:4b")).withTimeout(300000))
+        ran = ran + 1
+    }
+
+    if (ran == 0) {
+        fmt.println("skip: no ANTHROPIC_API_KEY, no OPENAI_API_KEY, no Ollama on localhost:11434")
+    }
+}
+
+fn envOr(name: string, fallback: string): string {
+    if (os.env(name).isEmpty()) {
+        return fallback
+    }
+
+    return os.env(name)
+}
+
+fn live(name: string, c: llm.Client): void {
+    try {
+        let r: llm.Response = c.send(llm.request().user("Reply with exactly the word: pong").maxTokens(2000))
+        assert(r.text.toLower().contains("pong"))
+        fmt.println("ok   ${name} send: ${r.text.trim()} (${r.usage.input} in, ${r.usage.output} out)")
+
+        let pieces: int[] = [0]
+        let counting: llm.Request = llm.request()
+            .user("Count from 1 to 5, separated by spaces.")
+            .maxTokens(2000)
+        let s: llm.Response = c.stream(counting, fn(e: llm.StreamEvent): bool {
+            if (e.kind == llm.TEXT) {
+                pieces[0] = pieces[0] + 1
+            }
+
+            return true
+        })
+        assert(s.text.contains("3") && pieces[0] > 0)
+        fmt.println("ok   ${name} stream: ${pieces[0]} pieces, \"${s.text.trim()}\"")
+
+        let req: llm.Request = llm.request()
+            .user("What is the weather in Paris? Use the get_weather tool, then answer in one sentence.")
+            .tool(
+                "get_weather",
+                "Current weather for a city",
+                { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+            )
+            .maxTokens(2000)
+        let asked: string[] = []
+        let done: llm.Run = c.run(req, fn(call: llm.ToolCall): string {
+            asked.push(call.arg("city").asString())
+            return "{\"city\":\"Paris\",\"conditions\":\"sunny\",\"celsius\":21}"
+        })
+        assert(asked.len() >= 1 && done.turns >= 2)
+        assert(done.response.text.toLower().contains("sunny") || done.response.text.contains("21"))
+        fmt.println("ok   ${name} tools: ${done.turns} turns, asked for ${asked[0]}: ${done.response.text.trim()}")
+    } catch (e: llm.LlmError) {
+        fmt.println("FAIL ${name}: ${e.message} (code ${e.code})")
+        os.exit(1)
+    }
+}

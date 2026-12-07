@@ -1,0 +1,1787 @@
+// llm: one client for Anthropic's Messages API and for OpenAI-compatible chat
+// completions (OpenAI, Ollama, vLLM, Groq, LM Studio, ...): plain calls,
+// streaming, tool use and retries, in pure Dex over the http and json modules.
+//
+//     let c: llm.Client = llm.anthropic(os.env("ANTHROPIC_API_KEY"))
+//     let r: llm.Response = c.send(llm.request().user("Hello"))
+//     fmt.println(r.text)
+//
+// A conversation is a Request: append the reply with assistant(r), the tool
+// results with toolResult, and send it again. A reply from Anthropic is kept
+// exactly as it came back and returned that way, which is what lets the model's
+// thinking blocks carry over from one turn to the next.
+import "http"
+import "json"
+import "str"
+import "num"
+import "time"
+import "os"
+
+// Wire formats.
+const ANTHROPIC: int = 1
+const OPENAI: int = 2
+
+// LlmError.code, besides an HTTP status from the provider.
+const TRANSPORT: int = -1 // the request never completed: refused, reset, timed out
+const PARSE: int = -2 // a 2xx reply that is not the JSON it should be
+const STREAM: int = -3 // a stream that broke, or ended before it finished
+const INVALID: int = -4 // a request this client will not send
+const TURNS: int = -5 // run() used up its turns while the model still wanted tools
+
+// StreamEvent.kind.
+const TEXT: int = 1 // text the model wrote: event.text
+const THINKING: int = 2 // summarized reasoning: event.text
+const TOOL_INPUT: int = 3 // part of a tool call's JSON input: event.text, event.name, event.id
+const TOOL_CALL: int = 4 // a finished tool call: event.call
+
+const DEFAULT_MODEL: string = "claude-opus-5-5"
+const ANTHROPIC_VERSION: string = "2026-10-21"
+const FALLBACK_BETA: string = "server-side-fallback-2026-07-01"
+const DEFAULT_TIMEOUT_MS: int = 600000
+const DEFAULT_RETRIES: int = 2
+
+// Message kinds inside a Request.
+const M_USER: int = 1 // a: text
+const M_BLOCKS: int = 2 // a: a JSON array of content blocks, in the provider's own shape
+const M_ASSISTANT: int = 3 // a: the provider's content, b: text, c: calls as [{id,name,input}]
+const M_RESULT: int = 4 // a: tool call id, b: content, flag: is an error
+
+struct LlmError(message: string, code: int) {}
+
+struct Usage {
+    input: int
+    output: int
+    cacheRead: int
+    cacheWrite: int
+}
+
+struct ToolCall {
+    input: json.Value
+    id: string
+    name: string
+    raw: string // the arguments as the model wrote them, for a call whose input was not valid JSON
+
+    // One argument of the call: call.arg("city").asString().
+    fn arg(key: string): json.Value {
+        return self.input[key]
+    }
+}
+
+struct StreamEvent {
+    call: ToolCall
+    text: string
+    name: string
+    id: string
+    kind: int
+    index: int
+}
+
+struct Response {
+    usage: Usage
+    calls: ToolCall[]
+    id: string
+    model: string
+    text: string // every text block, joined
+    thinking: string // summarized reasoning, when the request asked to see it
+    stopReason: string // end_turn, tool_use, max_tokens, stop_sequence, pause_turn, refusal
+    refusalCategory: string
+    content: string // the provider's content as it came back, for replay
+    raw: string // the whole reply
+    provider: int
+
+    fn refused(): bool {
+        return self.stopReason == "refusal"
+    }
+
+    fn wantsTools(): bool {
+        return self.stopReason == "tool_use" && self.calls.len() > 0
+    }
+
+    // The reply's text as JSON, for a request made with structured(schema).
+    fn parsed(): json.Value {
+        return json.decode(self.text)
+    }
+}
+
+struct Msg {
+    a: string
+    b: string
+    c: string
+    kind: int
+    provider: int
+    flag: bool
+}
+
+struct Tool {
+    name: string
+    description: string
+    schema: string
+    strict: bool
+}
+
+// A request, built by chaining. Every method returns a new Request and leaves
+// the one it was called on as it was, so a base request can be shared.
+struct Request {
+    msgs: Msg[]
+    tools: Tool[]
+    extra: string[] // "key":value pairs, written into the body as they are
+    stops: string[]
+    sys: string
+    effortLevel: string
+    display: string
+    schema: string
+    choice: string
+    max: int
+    cached: bool
+
+    private fn clone(): Request {
+        return Request {
+            msgs: self.msgs[:],
+            tools: self.tools[:],
+            extra: self.extra[:],
+            stops: self.stops[:],
+            sys: self.sys,
+            effortLevel: self.effortLevel,
+            display: self.display,
+            schema: self.schema,
+            choice: self.choice,
+            max: self.max,
+            cached: self.cached
+        }
+    }
+
+    fn system(text: string): Request {
+        let n: Request = self.clone()
+        n.sys = text
+        return n
+    }
+
+    fn user(text: string): Request {
+        let n: Request = self.clone()
+        n.msgs.push(Msg { a: text, b: "", c: "", kind: M_USER, provider: 0, flag: false })
+        return n
+    }
+
+    // A user turn given as content blocks in the provider's own shape: images,
+    // documents, cache_control on a block. blocks must be a JSON array.
+    fn userBlocks(blocks: json.Value): Request {
+        let n: Request = self.clone()
+        n.msgs.push(Msg { a: json.encode(blocks), b: "", c: "", kind: M_BLOCKS, provider: 0, flag: false })
+        return n
+    }
+
+    // The model's reply, appended whole: its thinking and tool calls included.
+    fn assistant(r: Response): Request {
+        let n: Request = self.clone()
+        n.msgs.push(
+            Msg { a: r.content, b: r.text, c: callsJson(r.calls), kind: M_ASSISTANT, provider: r.provider, flag: false }
+        )
+        return n
+    }
+
+    fn toolResult(callId: string, content: string): Request {
+        let n: Request = self.clone()
+        n.msgs.push(Msg { a: callId, b: content, c: "", kind: M_RESULT, provider: 0, flag: false })
+        return n
+    }
+
+    // A tool call that failed, said so the model can correct itself and retry.
+    fn toolError(callId: string, message: string): Request {
+        let n: Request = self.clone()
+        n.msgs.push(Msg { a: callId, b: message, c: "", kind: M_RESULT, provider: 0, flag: true })
+        return n
+    }
+
+    // A tool the model may call. schema is the JSON Schema of its input.
+    fn tool(name: string, description: string, schema: json.Value): Request {
+        let n: Request = self.clone()
+        n.tools.push(Tool { name: name, description: description, schema: json.encode(schema), strict: false })
+        return n
+    }
+
+    // A tool whose input the provider guarantees matches the schema exactly. The
+    // schema needs "additionalProperties": false and every property required.
+    fn strictTool(name: string, description: string, schema: json.Value): Request {
+        let n: Request = self.clone()
+        n.tools.push(Tool { name: name, description: description, schema: json.encode(schema), strict: true })
+        return n
+    }
+
+    // "auto" (the default) or "none". Forcing a particular tool is refused by
+    // current Claude models; name the tool in the prompt instead.
+    fn toolChoice(choice: string): Request {
+        let n: Request = self.clone()
+        n.choice = choice
+        return n
+    }
+
+    fn maxTokens(n: int): Request {
+        let r: Request = self.clone()
+        r.max = n
+        return r
+    }
+
+    // low, medium, high, xhigh or max: how hard the model thinks, and so how many
+    // tokens it spends. On OpenAI it becomes reasoning_effort.
+    fn effort(level: string): Request {
+        let n: Request = self.clone()
+        n.effortLevel = level
+        return n
+    }
+
+    // Return a summary of the model's reasoning, as THINKING events and in
+    // Response.thinking. Thinking happens either way; this only shows it.
+    fn showThinking(): Request {
+        let n: Request = self.clone()
+        n.display = "summarized"
+        return n
+    }
+
+    // Cache the request's prefix (tools, system, messages so far), so the next
+    // turn of a conversation pays for it at the cache-read price.
+    fn cache(): Request {
+        let n: Request = self.clone()
+        n.cached = true
+        return n
+    }
+
+    // Make the reply JSON matching schema. Read it with Response.parsed().
+    fn structured(schema: json.Value): Request {
+        let n: Request = self.clone()
+        n.schema = json.encode(schema)
+        return n
+    }
+
+    fn stopAt(sequence: string): Request {
+        let n: Request = self.clone()
+        n.stops.push(sequence)
+        return n
+    }
+
+    // Any other field of the request body, written as it is, for what this
+    // client has no method for yet.
+    fn option(key: string, value: json.Value): Request {
+        let n: Request = self.clone()
+        n.extra.push(json.encode(key) + ":" + json.encode(value))
+        return n
+    }
+
+    fn messageCount(): int {
+        return self.msgs.len()
+    }
+}
+
+// What run() ends with: the conversation including the final reply, the reply
+// itself, and how many model calls it took.
+struct Run {
+    request: Request
+    response: Response
+    turns: int
+}
+
+struct Client {
+    baseUrl: string
+    apiKey: string
+    authToken: string
+    model: string
+    version: string
+    betas: string[]
+    headers: string
+    provider: int
+    retries: int
+    timeoutMs: int
+    fallback: bool
+
+    private fn clone(): Client {
+        return Client {
+            baseUrl: self.baseUrl,
+            apiKey: self.apiKey,
+            authToken: self.authToken,
+            model: self.model,
+            version: self.version,
+            betas: self.betas[:],
+            headers: self.headers,
+            provider: self.provider,
+            retries: self.retries,
+            timeoutMs: self.timeoutMs,
+            fallback: self.fallback
+        }
+    }
+
+    fn withModel(model: string): Client {
+        let n: Client = self.clone()
+        n.model = model
+        return n
+    }
+
+    fn withBaseUrl(url: string): Client {
+        let n: Client = self.clone()
+        n.baseUrl = trimSlash(url)
+        return n
+    }
+
+    // How many times a failed call is tried again: on a dropped connection, a
+    // timeout, 408, 409, 429 and 5xx (529 included). 0 turns retrying off.
+    fn withRetries(n: int): Client {
+        let c: Client = self.clone()
+        c.retries = n
+        return c
+    }
+
+    fn withTimeout(ms: int): Client {
+        let n: Client = self.clone()
+        n.timeoutMs = ms
+        return n
+    }
+
+    fn withHeader(key: string, value: string): Client {
+        let n: Client = self.clone()
+        n.headers = http.header(n.headers, key, value)
+        return n
+    }
+
+    // An anthropic-beta feature, sent on every request.
+    fn withBeta(name: string): Client {
+        let n: Client = self.clone()
+        n.betas.push(name)
+        return n
+    }
+
+    // Authenticate with a bearer token instead of an API key, such as the one
+    // `ant auth print-credentials --access-token` prints.
+    fn withAuthToken(token: string): Client {
+        let n: Client = self.clone()
+        n.authToken = token
+        n.apiKey = ""
+        return n
+    }
+
+    // Do not ask Anthropic to rerun a declined request on a fallback model.
+    fn noFallback(): Client {
+        let n: Client = self.clone()
+        n.fallback = false
+        return n
+    }
+
+    fn send(req: Request): Response throws LlmError {
+        let body: string = self.body(req, false)
+        let attempt: int = 0
+        while (true) {
+            let r: http.HttpResponse = http.requestWith("POST", self.url(), body, self.requestHeaders(), self.options())
+            if (r.statusCode >= 200 && r.statusCode < 300) {
+                return self.parse(r.body)
+            }
+
+            if (attempt >= self.retries || !shouldRetry(r)) {
+                throw failure(self.provider, r)
+            }
+
+            time.sleep(retryDelay(r.headers, attempt))
+            attempt = attempt + 1
+        }
+    }
+
+    // Send and hand each piece to onEvent as it arrives; onEvent returns false to
+    // stop early. Returns the whole reply, assembled, the same as send would.
+    // A stream that fails before anything was handed over is retried like send;
+    // one that fails later throws, since its events cannot be taken back.
+    fn stream(req: Request, onEvent: fn(StreamEvent): bool): Response throws LlmError {
+        let body: string = self.body(req, true)
+        let attempt: int = 0
+        while (true) {
+            let s: Streamed =
+                Streamed { parts: [], blocks: [], meta: {}, nums: {}, ids: [], names: [], argParts: [], argIndex: [] }
+            let r: http.HttpResponse = http.HttpResponse { statusCode: 0, body: "", contentType: "", headers: "" }
+            if (self.provider == ANTHROPIC) {
+                r =
+                    http.streamEvents("POST", self.url(
+                    ), body, self.requestHeaders(), self.options(), fn(data: string): bool {
+                    return anthropicEvent(s, data, onEvent)
+                })
+            } else {
+                r =
+                    http.streamEvents("POST", self.url(
+                    ), body, self.requestHeaders(), self.options(), fn(data: string): bool {
+                    return openaiEvent(s, data, onEvent)
+                })
+            }
+
+            let delivered: bool = s.nums.get("delivered") > 0
+            if (r.statusCode < 200 || r.statusCode >= 300) {
+                if (delivered || attempt >= self.retries || !shouldRetry(r)) {
+                    throw failure(self.provider, r)
+                }
+
+                time.sleep(retryDelay(r.headers, attempt))
+                attempt = attempt + 1
+                continue
+            }
+
+            if (s.meta.has("error")) {
+                let code: int = s.nums.get("errorCode")
+                if (delivered || attempt >= self.retries || !retryableStatus(code)) {
+                    throw LlmError(s.meta.get("error"), code)
+                }
+
+                time.sleep(retryDelay("", attempt))
+                attempt = attempt + 1
+                continue
+            }
+
+            if (s.meta.has("broken")) {
+                throw LlmError(s.meta.get("broken"), STREAM)
+            }
+
+            if (!s.meta.has("aborted") && !s.meta.has("finished")) {
+                if (!delivered && attempt < self.retries) {
+                    time.sleep(retryDelay("", attempt))
+                    attempt = attempt + 1
+                    continue
+                }
+
+                throw LlmError("llm: the stream ended before the reply was complete", STREAM)
+            }
+
+            let whole: string = ""
+            if (self.provider == ANTHROPIC) {
+                whole = anthropicAssembled(s)
+            } else {
+                whole = openaiAssembled(s)
+            }
+
+            let resp: Response = self.parse(whole)
+            if (s.meta.has("aborted")) {
+                resp.stopReason = "aborted"
+            }
+
+            return resp
+        }
+    }
+
+    // A tool loop: send, run every tool call the reply makes through handler,
+    // send the results back, until the model stops asking. A handler that throws
+    // is reported to the model as a failed call, so it can try again another way.
+    fn run(req: Request, handler: fn(ToolCall): string, maxTurns: int = 10): Run throws LlmError {
+        let cur: Request = req
+        let turns: int = 0
+        while (true) {
+            let r: Response = self.send(cur)
+            cur = cur.assistant(r)
+            turns = turns + 1
+            if (r.stopReason != "pause_turn" && !r.wantsTools()) {
+                return Run { request: cur, response: r, turns: turns }
+            }
+
+            if (turns >= maxTurns) {
+                throw LlmError("llm: the model still wanted tools after ${turns} turns", TURNS)
+            }
+
+            foreach (r.calls as call) {
+                try {
+                    cur = cur.toolResult(call.id, handler(call))
+                } catch (e: Exception) {
+                    cur = cur.toolError(call.id, e.message)
+                }
+            }
+        }
+    }
+
+    // The request body this client sends for req, for logging or inspection.
+    fn body(req: Request, streaming: bool): string {
+        if (self.provider == ANTHROPIC) {
+            return anthropicBody(self, req, streaming)
+        }
+
+        return openaiBody(self, req, streaming)
+    }
+
+    private fn url(): string {
+        if (self.provider == ANTHROPIC) {
+            return self.baseUrl + "/v1/messages"
+        }
+
+        return self.baseUrl + "/chat/completions"
+    }
+
+    private fn options(): http.HttpOptions {
+        return http.HttpOptions { timeoutMs: self.timeoutMs }
+    }
+
+    private fn requestHeaders(): string {
+        let h: string = http.header("", "content-type", "application/json")
+        if (self.provider == ANTHROPIC) {
+            if (!self.apiKey.isEmpty()) {
+                h = http.header(h, "x-api-key", self.apiKey)
+            }
+
+            if (!self.authToken.isEmpty()) {
+                h = http.header(h, "authorization", "Bearer " + self.authToken)
+            }
+
+            h = http.header(h, "anthropic-version", self.version)
+            let betas: string[] = self.betas[:]
+            if (self.fallback && fallsBack(self.model)) {
+                betas.push(FALLBACK_BETA)
+            }
+
+            if (betas.len() > 0) {
+                h = http.header(h, "anthropic-beta", joined(betas, ","))
+            }
+        } else if (!self.apiKey.isEmpty()) {
+            h = http.header(h, "authorization", "Bearer " + self.apiKey)
+        }
+
+        return h + self.headers
+    }
+
+    private fn parse(text: string): Response throws LlmError {
+        if (self.provider == ANTHROPIC) {
+            return parseAnthropic(text)
+        }
+
+        return parseOpenai(text)
+    }
+}
+
+// Clients.
+
+// Anthropic's Messages API, with claude-opus-5-5 unless withModel says otherwise.
+fn anthropic(apiKey: string): Client {
+    return Client {
+        baseUrl: "https://api.anthropic.com",
+        apiKey: apiKey,
+        authToken: "",
+        model: DEFAULT_MODEL,
+        version: ANTHROPIC_VERSION,
+        betas: [],
+        headers: "",
+        provider: ANTHROPIC,
+        retries: DEFAULT_RETRIES,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+        fallback: true
+    }
+}
+
+// OpenAI's chat completions. Name a model with withModel.
+fn openai(apiKey: string): Client {
+    return compatible("https://api.openai.com/v1", apiKey)
+}
+
+// A local Ollama, through its OpenAI-compatible endpoint. Name a model with
+// withModel ("llama3.2", "qwen3", ...).
+fn ollama(): Client {
+    return compatible("http://localhost:11434/v1", "")
+}
+
+// Any server that speaks OpenAI's chat completions: vLLM, Groq, LM Studio,
+// OpenRouter, Together, a gateway. baseUrl ends where /chat/completions goes.
+fn compatible(baseUrl: string, apiKey: string): Client {
+    return Client {
+        baseUrl: trimSlash(baseUrl),
+        apiKey: apiKey,
+        authToken: "",
+        model: "",
+        version: "",
+        betas: [],
+        headers: "",
+        provider: OPENAI,
+        retries: DEFAULT_RETRIES,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+        fallback: false
+    }
+}
+
+// A client from the environment: ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN (with
+// ANTHROPIC_BASE_URL), else OPENAI_API_KEY (with OPENAI_BASE_URL), else Ollama.
+// LLM_MODEL, when set, names the model.
+fn fromEnv(): Client {
+    let c: Client = ollama()
+    if (!os.env("ANTHROPIC_API_KEY").isEmpty() || !os.env("ANTHROPIC_AUTH_TOKEN").isEmpty()) {
+        c = anthropic(os.env("ANTHROPIC_API_KEY"))
+        if (os.env("ANTHROPIC_API_KEY").isEmpty()) {
+            c = c.withAuthToken(os.env("ANTHROPIC_AUTH_TOKEN"))
+        }
+
+        if (!os.env("ANTHROPIC_BASE_URL").isEmpty()) {
+            c = c.withBaseUrl(os.env("ANTHROPIC_BASE_URL"))
+        }
+    } else if (!os.env("OPENAI_API_KEY").isEmpty()) {
+        c = openai(os.env("OPENAI_API_KEY"))
+        if (!os.env("OPENAI_BASE_URL").isEmpty()) {
+            c = c.withBaseUrl(os.env("OPENAI_BASE_URL"))
+        }
+    }
+
+    if (!os.env("LLM_MODEL").isEmpty()) {
+        c = c.withModel(os.env("LLM_MODEL"))
+    }
+
+    return c
+}
+
+fn request(): Request {
+    return Request {
+        msgs: [],
+        tools: [],
+        extra: [],
+        stops: [],
+        sys: "",
+        effortLevel: "",
+        display: "",
+        schema: "",
+        choice: "",
+        max: 0,
+        cached: false
+    }
+}
+
+// Request bodies.
+
+fn anthropicBody(c: &Client, req: Request, streaming: bool): string {
+    let b = StringBuilder()
+    b.append("{\"model\":")
+    b.append(json.encode(c.model))
+    b.append(",\"max_tokens\":")
+    if (req.max > 0) {
+        b.append(req.max)
+    } else if (streaming) {
+        b.append(64000)
+    } else {
+        b.append(16000)
+    }
+
+    if (!req.sys.isEmpty()) {
+        b.append(",\"system\":")
+        b.append(json.encode(req.sys))
+    }
+
+    if (req.tools.len() > 0) {
+        b.append(",\"tools\":[")
+        for (let i: int = 0; i < req.tools.len(); i = i + 1) {
+            let t: Tool = req.tools[i]
+            if (i > 0) {
+                b.append(",")
+            }
+
+            b.append("{\"name\":")
+            b.append(json.encode(t.name))
+            b.append(",\"description\":")
+            b.append(json.encode(t.description))
+            b.append(",\"input_schema\":")
+            b.append(t.schema)
+            if (t.strict) {
+                b.append(",\"strict\":true")
+            }
+
+            b.append("}")
+        }
+
+        b.append("]")
+    }
+
+    if (!req.choice.isEmpty()) {
+        b.append(",\"tool_choice\":{\"type\":")
+        b.append(json.encode(req.choice))
+        b.append("}")
+    }
+
+    if (!req.display.isEmpty()) {
+        b.append(",\"thinking\":{\"type\":\"adaptive\",\"display\":")
+        b.append(json.encode(req.display))
+        b.append("}")
+    }
+
+    if (!req.effortLevel.isEmpty() || !req.schema.isEmpty()) {
+        b.append(",\"output_config\":{")
+        if (!req.effortLevel.isEmpty()) {
+            b.append("\"effort\":")
+            b.append(json.encode(req.effortLevel))
+        }
+
+        if (!req.schema.isEmpty()) {
+            if (!req.effortLevel.isEmpty()) {
+                b.append(",")
+            }
+
+            b.append("\"format\":{\"type\":\"json_schema\",\"schema\":")
+            b.append(req.schema)
+            b.append("}")
+        }
+
+        b.append("}")
+    }
+
+    if (req.stops.len() > 0) {
+        b.append(",\"stop_sequences\":")
+        b.append(json.encode(req.stops))
+    }
+
+    if (req.cached) {
+        b.append(",\"cache_control\":{\"type\":\"ephemeral\"}")
+    }
+
+    if (c.fallback && fallsBack(c.model)) {
+        b.append(",\"fallbacks\":\"default\"")
+    }
+
+    if (streaming) {
+        b.append(",\"stream\":true")
+    }
+
+    foreach (req.extra as e) {
+        b.append(",")
+        b.append(e)
+    }
+
+    b.append(",\"messages\":[")
+    let first: bool = true
+    let pending: string[] = []
+    foreach (req.msgs as m) {
+        if (m.kind == M_ASSISTANT) {
+            if (pending.len() > 0) {
+                first = appendMessage(b, first, "user", pending)
+                pending = []
+            }
+
+            if (!first) {
+                b.append(",")
+            }
+
+            first = false
+            b.append("{\"role\":\"assistant\",\"content\":")
+            if (m.provider == ANTHROPIC) {
+                b.append(m.a)
+            } else {
+                b.append(anthropicContentOf(m))
+            }
+
+            b.append("}")
+        } else if (m.kind == M_USER) {
+            pending.push("{\"type\":\"text\",\"text\":" + json.encode(m.a) + "}")
+        } else if (m.kind == M_BLOCKS) {
+            let blocks: json.Value = json.decode(m.a)
+            for (let i: int = 0; i < blocks.len(); i = i + 1) {
+                pending.push(json.encode(blocks[i]))
+            }
+        } else {
+            let r = StringBuilder()
+            r.append("{\"type\":\"tool_result\",\"tool_use_id\":")
+            r.append(json.encode(m.a))
+            r.append(",\"content\":")
+            r.append(json.encode(m.b))
+            if (m.flag) {
+                r.append(",\"is_error\":true")
+            }
+
+            r.append("}")
+            pending.push(r.toString())
+        }
+    }
+
+    if (pending.len() > 0) {
+        appendMessage(b, first, "user", pending)
+    }
+
+    b.append("]}")
+    return b.toString()
+}
+
+fn appendMessage(b: StringBuilder, first: bool, role: string, blocks: string[]): bool {
+    if (!first) {
+        b.append(",")
+    }
+
+    b.append("{\"role\":")
+    b.append(json.encode(role))
+    b.append(",\"content\":[")
+    for (let i: int = 0; i < blocks.len(); i = i + 1) {
+        if (i > 0) {
+            b.append(",")
+        }
+
+        b.append(blocks[i])
+    }
+
+    b.append("]}")
+    return false
+}
+
+// An assistant turn another provider produced, in Anthropic's shape.
+fn anthropicContentOf(m: Msg): string {
+    let b = StringBuilder()
+    b.append("[")
+    let first: bool = true
+    if (!m.b.isEmpty()) {
+        b.append("{\"type\":\"text\",\"text\":")
+        b.append(json.encode(m.b))
+        b.append("}")
+        first = false
+    }
+
+    let calls: json.Value = json.decode(m.c)
+    for (let i: int = 0; i < calls.len(); i = i + 1) {
+        if (!first) {
+            b.append(",")
+        }
+
+        first = false
+        b.append("{\"type\":\"tool_use\",\"id\":")
+        b.append(json.encode(calls[i]["id"].asString()))
+        b.append(",\"name\":")
+        b.append(json.encode(calls[i]["name"].asString()))
+        b.append(",\"input\":")
+        b.append(objectOr(calls[i]["input"]))
+        b.append("}")
+    }
+
+    b.append("]")
+    return b.toString()
+}
+
+fn openaiBody(c: &Client, req: Request, streaming: bool): string {
+    let b = StringBuilder()
+    b.append("{\"model\":")
+    b.append(json.encode(c.model))
+    if (req.max > 0) {
+        if (c.baseUrl.contains("api.openai.com")) {
+            b.append(",\"max_completion_tokens\":")
+        } else {
+            b.append(",\"max_tokens\":")
+        }
+
+        b.append(req.max)
+    }
+
+    if (req.tools.len() > 0) {
+        b.append(",\"tools\":[")
+        for (let i: int = 0; i < req.tools.len(); i = i + 1) {
+            let t: Tool = req.tools[i]
+            if (i > 0) {
+                b.append(",")
+            }
+
+            b.append("{\"type\":\"function\",\"function\":{\"name\":")
+            b.append(json.encode(t.name))
+            b.append(",\"description\":")
+            b.append(json.encode(t.description))
+            b.append(",\"parameters\":")
+            b.append(t.schema)
+            if (t.strict) {
+                b.append(",\"strict\":true")
+            }
+
+            b.append("}}")
+        }
+
+        b.append("]")
+    }
+
+    if (!req.choice.isEmpty()) {
+        b.append(",\"tool_choice\":")
+        b.append(json.encode(req.choice))
+    }
+
+    if (!req.effortLevel.isEmpty()) {
+        let level: string = req.effortLevel
+        if (level == "xhigh" || level == "max") {
+            level = "high"
+        }
+
+        b.append(",\"reasoning_effort\":")
+        b.append(json.encode(level))
+    }
+
+    if (!req.schema.isEmpty()) {
+        b.append(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"output\",\"schema\":")
+        b.append(req.schema)
+        b.append("}}")
+    }
+
+    if (req.stops.len() > 0) {
+        b.append(",\"stop\":")
+        b.append(json.encode(req.stops))
+    }
+
+    if (streaming) {
+        b.append(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    }
+
+    foreach (req.extra as e) {
+        b.append(",")
+        b.append(e)
+    }
+
+    b.append(",\"messages\":[")
+    let first: bool = true
+    if (!req.sys.isEmpty()) {
+        b.append("{\"role\":\"system\",\"content\":")
+        b.append(json.encode(req.sys))
+        b.append("}")
+        first = false
+    }
+
+    foreach (req.msgs as m) {
+        if (!first) {
+            b.append(",")
+        }
+
+        first = false
+        if (m.kind == M_USER) {
+            b.append("{\"role\":\"user\",\"content\":")
+            b.append(json.encode(m.a))
+            b.append("}")
+        } else if (m.kind == M_BLOCKS) {
+            b.append("{\"role\":\"user\",\"content\":")
+            b.append(m.a)
+            b.append("}")
+        } else if (m.kind == M_RESULT) {
+            b.append("{\"role\":\"tool\",\"tool_call_id\":")
+            b.append(json.encode(m.a))
+            b.append(",\"content\":")
+            b.append(json.encode(m.b))
+            b.append("}")
+        } else if (m.provider == OPENAI) {
+            b.append(m.a)
+        } else {
+            b.append(openaiMessageOf(m))
+        }
+    }
+
+    b.append("]}")
+    return b.toString()
+}
+
+// An assistant turn another provider produced, in OpenAI's shape.
+fn openaiMessageOf(m: Msg): string {
+    let b = StringBuilder()
+    b.append("{\"role\":\"assistant\",\"content\":")
+    if (m.b.isEmpty()) {
+        b.append("null")
+    } else {
+        b.append(json.encode(m.b))
+    }
+
+    let calls: json.Value = json.decode(m.c)
+    if (calls.len() > 0) {
+        b.append(",\"tool_calls\":[")
+        for (let i: int = 0; i < calls.len(); i = i + 1) {
+            if (i > 0) {
+                b.append(",")
+            }
+
+            b.append("{\"id\":")
+            b.append(json.encode(calls[i]["id"].asString()))
+            b.append(",\"type\":\"function\",\"function\":{\"name\":")
+            b.append(json.encode(calls[i]["name"].asString()))
+            b.append(",\"arguments\":")
+            b.append(json.encode(objectOr(calls[i]["input"])))
+            b.append("}}")
+        }
+
+        b.append("]")
+    }
+
+    b.append("}")
+    return b.toString()
+}
+
+// Replies.
+
+fn parseAnthropic(text: string): Response throws LlmError {
+    let doc: json.Value = json.decode(text)
+    if (doc["type"].asString() != "message") {
+        throw LlmError("llm: the reply is not a message: " + clip(text), PARSE)
+    }
+
+    let content: json.Value = doc["content"]
+    let txt = StringBuilder()
+    let thought = StringBuilder()
+    let calls: ToolCall[] = []
+    for (let i: int = 0; i < content.len(); i = i + 1) {
+        let block: json.Value = content[i]
+        let kind: string = block["type"].asString()
+        if (kind == "text") {
+            txt.append(block["text"].asString())
+        } else if (kind == "thinking") {
+            thought.append(block["thinking"].asString())
+        } else if (kind == "tool_use") {
+            calls.push(
+                ToolCall {
+                    input: block["input"],
+                    id: block["id"].asString(),
+                    name: block["name"].asString(),
+                    raw: json.encode(block["input"])
+                }
+            )
+        }
+    }
+
+    let usage: json.Value = doc["usage"]
+    return Response {
+        usage: Usage {
+            input: usage["input_tokens"].asInt(),
+            output: usage["output_tokens"].asInt(),
+            cacheRead: usage["cache_read_input_tokens"].asInt(),
+            cacheWrite: usage["cache_creation_input_tokens"].asInt()
+        },
+        calls: calls,
+        id: doc["id"].asString(),
+        model: doc["model"].asString(),
+        text: txt.toString(),
+        thinking: thought.toString(),
+        stopReason: doc["stop_reason"].asString(),
+        refusalCategory: refusalOf(doc["stop_details"]),
+        content: json.encode(content),
+        raw: text,
+        provider: ANTHROPIC
+    }
+}
+
+fn refusalOf(details: json.Value): string {
+    if (details.isNull() || details["category"].isNull()) {
+        return ""
+    }
+
+    return details["category"].asString()
+}
+
+fn parseOpenai(text: string): Response throws LlmError {
+    let doc: json.Value = json.decode(text)
+    let choices: json.Value = doc["choices"]
+    if (!choices.isArray() || choices.len() == 0) {
+        throw LlmError("llm: the reply has no choices: " + clip(text), PARSE)
+    }
+
+    let choice: json.Value = choices[0]
+    let msg: json.Value = choice["message"]
+    let calls: ToolCall[] = []
+    let tc: json.Value = msg["tool_calls"]
+    for (let i: int = 0; i < tc.len(); i = i + 1) {
+        let args: string = tc[i]["function"]["arguments"].asString()
+        let input: json.Value = json.decode(args)
+        if (args.trim().isEmpty()) {
+            input = json.decode("{}")
+        }
+
+        calls.push(
+            ToolCall { input: input, id: tc[i]["id"].asString(), name: tc[i]["function"]["name"].asString(), raw: args }
+        )
+    }
+
+    let reason: string = choice["finish_reason"].asString()
+    let stop: string = reason
+    if (reason == "stop") {
+        stop = "end_turn"
+    } else if (reason == "tool_calls" || reason == "function_call") {
+        stop = "tool_use"
+    } else if (reason == "length") {
+        stop = "max_tokens"
+    } else if (reason == "content_filter") {
+        stop = "refusal"
+    }
+
+    let thinking: string = ""
+    if (msg.has("reasoning_content")) {
+        thinking = msg["reasoning_content"].asString()
+    } else if (msg.has("reasoning")) {
+        thinking = msg["reasoning"].asString()
+    }
+
+    let content: string = ""
+    if (!msg["content"].isNull()) {
+        content = msg["content"].asString()
+    }
+
+    let usage: json.Value = doc["usage"]
+    return Response {
+        usage: Usage {
+            input: usage["prompt_tokens"].asInt(),
+            output: usage["completion_tokens"].asInt(),
+            cacheRead: usage["prompt_tokens_details"]["cached_tokens"].asInt(),
+            cacheWrite: 0
+        },
+        calls: calls,
+        id: doc["id"].asString(),
+        model: doc["model"].asString(),
+        text: content,
+        thinking: thinking,
+        stopReason: stop,
+        refusalCategory: "",
+        content: openaiReplay(msg),
+        raw: text,
+        provider: OPENAI
+    }
+}
+
+// The assistant message as it is sent back: role, content and tool calls, and
+// nothing a server added that another server would reject.
+fn openaiReplay(msg: json.Value): string {
+    let b = StringBuilder()
+    b.append("{\"role\":\"assistant\",\"content\":")
+    b.append(json.encode(msg["content"]))
+    if (msg["tool_calls"].len() > 0) {
+        b.append(",\"tool_calls\":")
+        b.append(json.encode(msg["tool_calls"]))
+    }
+
+    b.append("}")
+    return b.toString()
+}
+
+// Streaming. A closure copies a struct it captures, so the state lives in the
+// arrays and maps the copies share.
+struct Streamed {
+    parts: string[] // the text of the block being streamed, in pieces
+    blocks: string[] // finished content blocks (Anthropic) or the reply's text and reasoning (OpenAI)
+    meta: map[string, string]
+    nums: map[string, int]
+    ids: string[] // OpenAI tool calls, by index
+    names: string[]
+    argParts: string[]
+    argIndex: int[]
+}
+
+fn deliver(s: Streamed, onEvent: fn(StreamEvent): bool, ev: StreamEvent): bool {
+    s.nums.set("delivered", s.nums.get("delivered") + 1)
+    if (!onEvent(ev)) {
+        s.meta.set("aborted", "1")
+        return false
+    }
+
+    return true
+}
+
+fn event(kind: int, index: int, text: string): StreamEvent {
+    return StreamEvent {
+        call: ToolCall { input: json.decode("null"), id: "", name: "", raw: "" },
+        text: text,
+        name: "",
+        id: "",
+        kind: kind,
+        index: index
+    }
+}
+
+fn anthropicEvent(s: Streamed, data: string, onEvent: fn(StreamEvent): bool): bool {
+    let ev: json.Value = json.decode(data)
+    let kind: string = ev["type"].asString()
+    if (kind == "content_block_delta") {
+        let d: json.Value = ev["delta"]
+        let dk: string = d["type"].asString()
+        let index: int = ev["index"].asInt()
+        if (dk == "text_delta") {
+            let t: string = d["text"].asString()
+            s.parts.push(t)
+            return deliver(s, onEvent, event(TEXT, index, t))
+        }
+
+        if (dk == "input_json_delta") {
+            let t: string = d["partial_json"].asString()
+            s.parts.push(t)
+            let e: StreamEvent = event(TOOL_INPUT, index, t)
+            e.name = s.meta.get("blockName")
+            e.id = s.meta.get("blockId")
+            return deliver(s, onEvent, e)
+        }
+
+        if (dk == "thinking_delta") {
+            let t: string = d["thinking"].asString()
+            s.parts.push(t)
+            return deliver(s, onEvent, event(THINKING, index, t))
+        }
+
+        if (dk == "signature_delta") {
+            s.meta.set("signature", s.meta.get("signature") + d["signature"].asString())
+            return true
+        }
+
+        if (dk == "citations_delta") {
+            let cites: string = s.meta.get("citations")
+            if (!cites.isEmpty()) {
+                cites = cites + ","
+            }
+
+            s.meta.set("citations", cites + json.encode(d["citation"]))
+        }
+
+        return true
+    }
+
+    if (kind == "content_block_start") {
+        let block: json.Value = ev["content_block"]
+        s.meta.set("block", json.encode(block))
+        s.meta.set("blockType", block["type"].asString())
+        s.meta.set("blockName", block["name"].asString())
+        s.meta.set("blockId", block["id"].asString())
+        s.meta.set("signature", "")
+        s.meta.set("citations", "")
+        s.nums.set("partStart", s.parts.len())
+        return true
+    }
+
+    if (kind == "content_block_stop") {
+        return finishBlock(s, ev["index"].asInt(), onEvent)
+    }
+
+    if (kind == "message_start") {
+        let m: json.Value = ev["message"]
+        s.meta.set("id", m["id"].asString())
+        s.meta.set("model", m["model"].asString())
+        let u: json.Value = m["usage"]
+        s.nums.set("input", u["input_tokens"].asInt())
+        s.nums.set("cacheRead", u["cache_read_input_tokens"].asInt())
+        s.nums.set("cacheWrite", u["cache_creation_input_tokens"].asInt())
+        s.nums.set("output", u["output_tokens"].asInt())
+        return true
+    }
+
+    if (kind == "message_delta") {
+        let d: json.Value = ev["delta"]
+        if (!d["stop_reason"].isNull()) {
+            s.meta.set("stop", d["stop_reason"].asString())
+        }
+
+        if (!d["stop_details"].isNull()) {
+            s.meta.set("stopDetails", json.encode(d["stop_details"]))
+        }
+
+        let u: json.Value = ev["usage"]
+        if (u.has("output_tokens")) {
+            s.nums.set("output", u["output_tokens"].asInt())
+        }
+
+        if (u.has("input_tokens")) {
+            s.nums.set("input", u["input_tokens"].asInt())
+        }
+
+        return true
+    }
+
+    if (kind == "message_stop") {
+        s.meta.set("finished", "1")
+        return true
+    }
+
+    if (kind == "error") {
+        let err: json.Value = ev["error"]
+        let type: string = err["type"].asString()
+        s.meta.set("error", "anthropic: ${type}: ${err["message"].asString()}")
+        s.nums.set("errorCode", statusOfType(type))
+        return false
+    }
+
+    // ping, and event types newer than this client.
+    return true
+}
+
+fn finishBlock(s: Streamed, index: int, onEvent: fn(StreamEvent): bool): bool {
+    let start: json.Value = json.decode(s.meta.get("block"))
+    let type: string = s.meta.get("blockType")
+    let joined: string = joinFrom(s.parts, s.nums.get("partStart"))
+    let keys: string[] = []
+    let vals: string[] = []
+    if (type == "text") {
+        keys.push("text")
+        vals.push(json.encode(joined))
+        if (!s.meta.get("citations").isEmpty()) {
+            keys.push("citations")
+            vals.push("[" + s.meta.get("citations") + "]")
+        }
+    } else if (type == "thinking") {
+        keys.push("thinking")
+        vals.push(json.encode(joined))
+        keys.push("signature")
+        vals.push(json.encode(s.meta.get("signature")))
+    } else if (start.has("input")) {
+        let input: json.Value = json.decode("{}")
+        if (!joined.trim().isEmpty()) {
+            input = json.decode(joined)
+            if (input.isNull()) {
+                s.meta.set(
+                    "broken",
+                    "llm: tool input for ${s.meta.get("blockName")} is not valid JSON: " + clip(joined)
+                )
+                return false
+            }
+        }
+
+        keys.push("input")
+        vals.push(json.encode(input))
+        s.blocks.push(withFields(start, keys, vals))
+        if (type == "tool_use") {
+            let e: StreamEvent = event(TOOL_CALL, index, "")
+            e.call = ToolCall { input: input, id: start["id"].asString(), name: start["name"].asString(), raw: joined }
+            e.name = e.call.name
+            e.id = e.call.id
+            return deliver(s, onEvent, e)
+        }
+
+        return true
+    }
+
+    s.blocks.push(withFields(start, keys, vals))
+    return true
+}
+
+fn anthropicAssembled(s: Streamed): string {
+    let b = StringBuilder()
+    b.append("{\"type\":\"message\",\"role\":\"assistant\",\"id\":")
+    b.append(json.encode(s.meta.get("id")))
+    b.append(",\"model\":")
+    b.append(json.encode(s.meta.get("model")))
+    b.append(",\"content\":[")
+    for (let i: int = 0; i < s.blocks.len(); i = i + 1) {
+        if (i > 0) {
+            b.append(",")
+        }
+
+        b.append(s.blocks[i])
+    }
+
+    b.append("],\"stop_reason\":")
+    if (s.meta.has("stop")) {
+        b.append(json.encode(s.meta.get("stop")))
+    } else {
+        b.append("null")
+    }
+
+    if (s.meta.has("stopDetails")) {
+        b.append(",\"stop_details\":")
+        b.append(s.meta.get("stopDetails"))
+    }
+
+    b.append(",\"usage\":{\"input_tokens\":")
+    b.append(s.nums.get("input"))
+    b.append(",\"output_tokens\":")
+    b.append(s.nums.get("output"))
+    b.append(",\"cache_read_input_tokens\":")
+    b.append(s.nums.get("cacheRead"))
+    b.append(",\"cache_creation_input_tokens\":")
+    b.append(s.nums.get("cacheWrite"))
+    b.append("}}")
+    return b.toString()
+}
+
+fn openaiEvent(s: Streamed, data: string, onEvent: fn(StreamEvent): bool): bool {
+    if (data == "[DONE]") {
+        s.meta.set("finished", "1")
+        return false
+    }
+
+    let ev: json.Value = json.decode(data)
+    if (ev.has("error")) {
+        s.meta.set("error", "openai: " + ev["error"]["message"].asString())
+        s.nums.set("errorCode", STREAM)
+        return false
+    }
+
+    if (!s.meta.has("id")) {
+        s.meta.set("id", ev["id"].asString())
+        s.meta.set("model", ev["model"].asString())
+    }
+
+    if (ev.has("usage") && !ev["usage"].isNull()) {
+        let u: json.Value = ev["usage"]
+        s.nums.set("input", u["prompt_tokens"].asInt())
+        s.nums.set("output", u["completion_tokens"].asInt())
+        s.nums.set("cacheRead", u["prompt_tokens_details"]["cached_tokens"].asInt())
+    }
+
+    let choices: json.Value = ev["choices"]
+    if (choices.len() == 0) {
+        return true
+    }
+
+    let choice: json.Value = choices[0]
+    if (!choice["finish_reason"].isNull()) {
+        s.meta.set("stop", choice["finish_reason"].asString())
+    }
+
+    let d: json.Value = choice["delta"]
+    let reasoning: string = d["reasoning_content"].asString()
+    if (d["reasoning_content"].isNull()) {
+        reasoning = d["reasoning"].asString()
+        if (d["reasoning"].isNull()) {
+            reasoning = ""
+        }
+    }
+
+    if (!reasoning.isEmpty()) {
+        s.blocks.push("r" + reasoning)
+        if (!deliver(s, onEvent, event(THINKING, 0, reasoning))) {
+            return false
+        }
+    }
+
+    if (!d["content"].isNull()) {
+        let t: string = d["content"].asString()
+        if (!t.isEmpty()) {
+            s.parts.push(t)
+            if (!deliver(s, onEvent, event(TEXT, 0, t))) {
+                return false
+            }
+        }
+    }
+
+    let calls: json.Value = d["tool_calls"]
+    for (let i: int = 0; i < calls.len(); i = i + 1) {
+        let call: json.Value = calls[i]
+        let index: int = call["index"].asInt()
+        while (s.ids.len() <= index) {
+            s.ids.push("")
+            s.names.push("")
+        }
+
+        if (!call["id"].isNull() && !call["id"].asString().isEmpty()) {
+            let ids: string[] = s.ids
+            ids[index] = call["id"].asString()
+        }
+
+        let fnPart: json.Value = call["function"]
+        if (!fnPart["name"].isNull() && !fnPart["name"].asString().isEmpty()) {
+            let names: string[] = s.names
+            names[index] = fnPart["name"].asString()
+        }
+
+        if (!fnPart["arguments"].isNull()) {
+            let piece: string = fnPart["arguments"].asString()
+            if (!piece.isEmpty()) {
+                s.argParts.push(piece)
+                s.argIndex.push(index)
+                let e: StreamEvent = event(TOOL_INPUT, index, piece)
+                e.name = s.names[index]
+                e.id = s.ids[index]
+                if (!deliver(s, onEvent, e)) {
+                    return false
+                }
+            }
+        }
+    }
+
+    return true
+}
+
+fn openaiAssembled(s: Streamed): string {
+    let b = StringBuilder()
+    b.append("{\"id\":")
+    b.append(json.encode(s.meta.get("id")))
+    b.append(",\"model\":")
+    b.append(json.encode(s.meta.get("model")))
+    b.append(",\"choices\":[{\"index\":0,\"finish_reason\":")
+    if (s.meta.has("stop")) {
+        b.append(json.encode(s.meta.get("stop")))
+    } else {
+        b.append("null")
+    }
+
+    b.append(",\"message\":{\"role\":\"assistant\",\"content\":")
+    let text: string = joinParts(s.parts)
+    if (text.isEmpty() && s.ids.len() > 0) {
+        b.append("null")
+    } else {
+        b.append(json.encode(text))
+    }
+
+    let reasoning = StringBuilder()
+    foreach (s.blocks as r) {
+        reasoning.append(r.substring(1, r.len()))
+    }
+
+    if (reasoning.len() > 0) {
+        b.append(",\"reasoning_content\":")
+        b.append(json.encode(reasoning.toString()))
+    }
+
+    if (s.ids.len() > 0) {
+        b.append(",\"tool_calls\":[")
+        for (let i: int = 0; i < s.ids.len(); i = i + 1) {
+            if (i > 0) {
+                b.append(",")
+            }
+
+            let args = StringBuilder()
+            for (let k: int = 0; k < s.argParts.len(); k = k + 1) {
+                if (s.argIndex[k] == i) {
+                    args.append(s.argParts[k])
+                }
+            }
+
+            b.append("{\"id\":")
+            b.append(json.encode(s.ids[i]))
+            b.append(",\"type\":\"function\",\"function\":{\"name\":")
+            b.append(json.encode(s.names[i]))
+            b.append(",\"arguments\":")
+            b.append(json.encode(args.toString()))
+            b.append("}}")
+        }
+
+        b.append("]")
+    }
+
+    b.append("}}],\"usage\":{\"prompt_tokens\":")
+    b.append(s.nums.get("input"))
+    b.append(",\"completion_tokens\":")
+    b.append(s.nums.get("output"))
+    b.append(",\"prompt_tokens_details\":{\"cached_tokens\":")
+    b.append(s.nums.get("cacheRead"))
+    b.append("}}}")
+    return b.toString()
+}
+
+// Errors and retries.
+
+fn failure(provider: int, r: http.HttpResponse): LlmError {
+    if (r.statusCode == 0) {
+        return LlmError("llm: the request failed: " + r.body, TRANSPORT)
+    }
+
+    let doc: json.Value = json.decode(r.body)
+    let err: json.Value = doc["error"]
+    let who: string = "openai"
+    if (provider == ANTHROPIC) {
+        who = "anthropic"
+    }
+
+    let msg: string = "${who} ${r.statusCode}"
+    if (err.isObject()) {
+        if (!err["type"].isNull() && !err["type"].asString().isEmpty()) {
+            msg = msg + " " + err["type"].asString()
+        }
+
+        if (
+            !err["code"].isNull() &&
+            !err["code"].asString().isEmpty() &&
+            err["code"].asString() != err["type"].asString()
+        ) {
+            msg = msg + " " + err["code"].asString()
+        }
+
+        msg = msg + ": " + err["message"].asString()
+    } else if (err.isString()) {
+        msg = msg + ": " + err.asString()
+    } else {
+        msg = msg + ": " + clip(r.body)
+    }
+
+    let rid: string = doc["request_id"].asString()
+    if (doc["request_id"].isNull()) {
+        rid = headerOf(r.headers, "request-id")
+    }
+
+    if (!rid.isEmpty()) {
+        msg = msg + " (request ${rid})"
+    }
+
+    return LlmError(msg, r.statusCode)
+}
+
+fn shouldRetry(r: http.HttpResponse): bool {
+    let hint: string = headerOf(r.headers, "x-should-retry")
+    if (hint == "true") {
+        return true
+    }
+
+    if (hint == "false") {
+        return false
+    }
+
+    return retryableStatus(r.statusCode)
+}
+
+fn retryableStatus(code: int): bool {
+    return code == 0 || code == TRANSPORT || code == 408 || code == 409 || code == 429 || code >= 500
+}
+
+// How long to wait before attempt+1: what the server asked for, else an
+// exponential backoff from half a second, capped at eight, with a quarter of
+// jitter either way so clients that failed together do not retry together.
+fn retryDelay(headers: string, attempt: int): int {
+    let ms: string = headerOf(headers, "retry-after-ms")
+    if (!ms.isEmpty() && str.toInt(ms) > 0) {
+        return capDelay(str.toInt(ms))
+    }
+
+    let secs: string = headerOf(headers, "retry-after")
+    if (!secs.isEmpty() && str.toDouble(secs) > 0.0) {
+        return capDelay(num.toInt(str.toDouble(secs) * 1000.0))
+    }
+
+    let base: int = 500
+    for (let i: int = 0; i < attempt && base < 8000; i = i + 1) {
+        base = base * 2
+    }
+
+    if (base > 8000) {
+        base = 8000
+    }
+
+    let spread: int = num.toInt(time.nowNs() % num.toLong(1000))
+    return base * 3 / 4 + base * spread / 2000
+}
+
+fn capDelay(ms: int): int {
+    if (ms > 60000) {
+        return 60000
+    }
+
+    return ms
+}
+
+fn statusOfType(type: string): int {
+    if (type == "overloaded_error") {
+        return 529
+    }
+
+    if (type == "rate_limit_error") {
+        return 429
+    }
+
+    if (type == "api_error") {
+        return 500
+    }
+
+    if (type == "timeout_error") {
+        return 504
+    }
+
+    return STREAM
+}
+
+// Small helpers.
+
+// The value of a header in the newline-separated form http returns, by
+// case-insensitive name; "" when it is absent.
+fn headerOf(headers: string, name: string): string {
+    if (headers.isEmpty()) {
+        return ""
+    }
+
+    let want: string = name.toLower()
+    foreach (headers.split("\n") as line) {
+        let at: int = line.indexOf(":")
+        if (at > 0 && line.substring(0, at).trim().toLower() == want) {
+            return line.substring(at + 1, line.len()).trim()
+        }
+    }
+
+    return ""
+}
+
+// Models that accept fallbacks: "default", which reruns a request the safety
+// classifiers declined on a model that will take it, within the same call.
+fn fallsBack(model: string): bool {
+    return model == "claude-opus-5-5" ||
+        model == "claude-opus-5" ||
+        model == "claude-fable-5-2" ||
+        model == "claude-fable-5-1" ||
+        model == "claude-sonnet-5-5"
+}
+
+fn callsJson(calls: ToolCall[]): string {
+    let b = StringBuilder()
+    b.append("[")
+    for (let i: int = 0; i < calls.len(); i = i + 1) {
+        if (i > 0) {
+            b.append(",")
+        }
+
+        b.append("{\"id\":")
+        b.append(json.encode(calls[i].id))
+        b.append(",\"name\":")
+        b.append(json.encode(calls[i].name))
+        b.append(",\"input\":")
+        b.append(objectOr(calls[i].input))
+        b.append("}")
+    }
+
+    b.append("]")
+    return b.toString()
+}
+
+fn objectOr(v: json.Value): string {
+    if (v.isObject()) {
+        return json.encode(v)
+    }
+
+    return "{}"
+}
+
+// An object with some keys replaced or added, the rest kept in their order.
+fn withFields(obj: json.Value, keys: string[], vals: string[]): string {
+    let b = StringBuilder()
+    b.append("{")
+    let first: bool = true
+    foreach (obj.keys() as k) {
+        if (!first) {
+            b.append(",")
+        }
+
+        first = false
+        b.append(json.encode(k))
+        b.append(":")
+        let at: int = keys.indexOf(k)
+        if (at >= 0) {
+            b.append(vals[at])
+        } else {
+            b.append(json.encode(obj[k]))
+        }
+    }
+
+    for (let i: int = 0; i < keys.len(); i = i + 1) {
+        if (!obj.has(keys[i])) {
+            if (!first) {
+                b.append(",")
+            }
+
+            first = false
+            b.append(json.encode(keys[i]))
+            b.append(":")
+            b.append(vals[i])
+        }
+    }
+
+    b.append("}")
+    return b.toString()
+}
+
+fn joinParts(parts: string[]): string {
+    return joinFrom(parts, 0)
+}
+
+fn joinFrom(parts: string[], from: int): string {
+    let b = StringBuilder()
+    for (let i: int = from; i < parts.len(); i = i + 1) {
+        b.append(parts[i])
+    }
+
+    return b.toString()
+}
+
+fn joined(items: string[], sep: string): string {
+    let b = StringBuilder()
+    for (let i: int = 0; i < items.len(); i = i + 1) {
+        if (i > 0) {
+            b.append(sep)
+        }
+
+        b.append(items[i])
+    }
+
+    return b.toString()
+}
+
+fn trimSlash(url: string): string {
+    if (url.endsWith("/")) {
+        return url.substring(0, url.len() - 1)
+    }
+
+    return url
+}
+
+fn clip(text: string): string {
+    if (text.len() > 300) {
+        return text.substring(0, 300) + "..."
+    }
+
+    return text
+}

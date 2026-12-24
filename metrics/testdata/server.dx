@@ -1,0 +1,60 @@
+// A process serving a registry for metrics_test.dx: GET /metrics through
+// reg.serveOn, a stand-in for the Pushgateway that records what is pushed
+// (read back from GET /pushed), and POST /late, which registers a metric after
+// the server has started.
+//
+//     ./build/server 5694
+import "http"
+import "os"
+import "str"
+import "github.com/ensamuel7/dex-modules/metrics"
+
+let pushed: string[] = []
+
+fn main(): void {
+    let port: int = 5694
+    if (os.args().len() > 0) {
+        port = str.toInt(os.args()[0])
+    }
+
+    let reg: metrics.Registry = metrics.registry()
+    try {
+        reg.counter("scrapes_total", "Scrapes.").inc()
+    } catch (e: metrics.MetricsError) {
+        os.exit(1)
+    }
+
+    http.inline()
+    http.route("POST", "/late", fn(): http.HttpResponse {
+        reg.gauge("late", "").set(2.0)
+        return http.response(200, "", "text/plain")
+    })
+    http.route("GET", "/pushed", fn(): http.HttpResponse {
+        return http.response(200, joined(pushed), "text/plain")
+    })
+    http.route("PUT", "/metrics/job/:job", fn(req: http.HttpRequest): http.HttpResponse {
+        pushed.push(req.params.get("job"))
+        pushed.push(req.headers.get("content-type"))
+        pushed.push(req.body)
+        return http.response(200, "", "text/plain")
+    })
+    http.route("PUT", "/metrics/job@base64/:job", fn(req: http.HttpRequest): http.HttpResponse {
+        pushed.push("b64:" + req.params.get("job"))
+        return http.response(202, "", "text/plain")
+    })
+    http.route("PUT", "/broken/metrics/job/:job", fn(): http.HttpResponse {
+        return http.response(400, "bad metrics", "text/plain")
+    })
+    reg.serveOn("127.0.0.1", port)
+}
+
+// Each entry on its own line, then "---".
+fn joined(items: string[]): string {
+    let b = StringBuilder()
+    foreach (items as s) {
+        b.append(s)
+        b.append("\n---\n")
+    }
+
+    return b.toString()
+}

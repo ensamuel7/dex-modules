@@ -18,6 +18,9 @@ released without a new compiler.
 | `livething/` | `github.com/ensamuel7/dex-modules/livething` | nothing: a [LiveThing](https://livething.dev) server for `@livething/client`, in pure Dex | |
 | `llm/` | `github.com/ensamuel7/dex-modules/llm` | nothing: Anthropic and OpenAI-compatible models (OpenAI, Ollama, vLLM…), with streaming and tool use, in pure Dex | |
 | `mcp/` | `github.com/ensamuel7/dex-modules/mcp` | nothing: Model Context Protocol servers and clients over stdio and Streamable HTTP; a small C header starts stdio servers | |
+| `vector/` | `github.com/ensamuel7/dex-modules/vector` | nothing: an HNSW similarity-search index in a C header, with pgvector helpers | |
+| `log/` | `github.com/ensamuel7/dex-modules/log` | nothing: structured logging, logfmt or JSON, to stderr, stdout or a buffered file; a small C header writes | |
+| `metrics/` | `github.com/ensamuel7/dex-modules/metrics` | nothing: a Prometheus client, lock-free counters, gauges and histograms in a small C header | |
 | `example/` | `github.com/ensamuel7/dex-modules/example` | uses both | |
 
 The C wrappers find their library through `pkg-config`, so `pkg-config` has to be
@@ -95,6 +98,9 @@ cd rabbitmq && ./test.sh          # starts a RabbitMQ 4 in Docker
 cd livething && ./test.sh         # needs node; drives it with @livething/client
 cd llm      && ./test.sh         # against a mock it starts; ./test.sh live for real models
 cd mcp      && ./test.sh         # its test server over HTTP, stdio and the handshake era
+cd vector   && ./test.sh         # ./test.sh bench for 100,000 vectors
+cd log      && ./test.sh
+cd metrics  && ./test.sh         # starts a server it scrapes; ./test.sh bench
 cd example && dex run main.dx
 ```
 

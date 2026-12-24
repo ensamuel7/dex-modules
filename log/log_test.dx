@@ -1,0 +1,528 @@
+// log's tests. Some run this binary again as a child, to read its stderr or
+// see what it leaves behind at exit, so build it and run it from log/:
+//
+//     ./test.sh            the suite
+//     ./test.sh threads    one group
+//     ./test.sh bench      the benchmark
+import "file"
+import "fmt"
+import "json"
+import "math"
+import "num"
+import "os"
+import "str"
+import "time"
+import "github.com/ensamuel7/dex-modules/log"
+
+const SELF: string = "./build/log_test"
+
+let dir: string = ""
+
+fn main(): void {
+    let args: string[] = os.args()
+    if (args.len() > 0 && args[0] == "--child") {
+        child(args[1], args[2])
+        return
+    }
+
+    dir = "build/tmp-" + str.fromLong(time.nowNs())
+    file.mkdirp(dir)
+    let only: string = os.env("LOG_ONLY")
+    if (only == "bench") {
+        bench()
+        file.removeAll(dir)
+        return
+    }
+
+    let groups: string[] = ["render", "escaping", "levels", "files", "buffered", "sampling", "env", "threads"]
+    foreach (groups as g) {
+        if (!only.isEmpty() && only != g) {
+            continue
+        }
+
+        let started: long = time.now()
+        try {
+            group(g)
+        } catch (e: Exception) {
+            fmt.println("FAIL ${g}: ${e.message}")
+            os.exit(1)
+        }
+
+        fmt.println("ok   ${g} (${time.now() - started} ms)")
+    }
+
+    file.removeAll(dir)
+}
+
+fn group(g: string): void throws log.LogError {
+    if (g == "render") {
+        rendering()
+    } else if (g == "escaping") {
+        escaping()
+    } else if (g == "levels") {
+        levels()
+    } else if (g == "files") {
+        files()
+    } else if (g == "buffered") {
+        buffering()
+    } else if (g == "sampling") {
+        sampling()
+    } else if (g == "env") {
+        environment()
+    } else if (g == "threads") {
+        threads()
+    }
+}
+
+fn plain(): log.Logger {
+    return log.new().withoutTime()
+}
+
+// The exact lines, in both formats.
+fn rendering(): void {
+    let t: log.Logger = plain()
+    let f: log.Fields = log.str("path", "/users")
+        .int("status", 200)
+        .ms("took", 12)
+        .bool("cached", false)
+    assert(
+        t.render(log.INFO, "request done", f) ==
+        "level=INFO msg=\"request done\" path=/users status=200 took=12ms cached=false\n"
+    )
+    let j: log.Logger = t.json()
+    assert(
+        j.render(log.INFO, "request done", f) ==
+        "{\"level\":\"INFO\",\"msg\":\"request done\",\"path\":\"/users\",\"status\":200,\"took\":12,\"cached\":false}\n"
+    )
+
+    // Bound fields and names come before the record's own.
+    let svc: log.Logger = j.with(log.str("service", "api"))
+        .named("http")
+        .named("router")
+    assert(
+        svc.render(log.WARN, "slow", log.num("ms", 900)) ==
+        "{\"level\":\"WARN\",\"logger\":\"http.router\",\"msg\":\"slow\",\"service\":\"api\",\"ms\":900}\n"
+    )
+    assert(
+        t.with(log.str("service", "api")).named("db").render(log.ERROR, "x", log.none()) ==
+        "level=ERROR logger=db msg=x service=api\n"
+    )
+
+    // Numbers: the shortest form that reads back, and names for the rest.
+    let nums: log.Fields = log.fields()
+        .double("a", 0.1)
+        .double("b", 1.5)
+        .double("c", 123456789.125)
+        .long("d", 9223372036854775807)
+    assert(
+        j.render(log.INFO, "n", nums) ==
+        "{\"level\":\"INFO\",\"msg\":\"n\",\"a\":0.1,\"b\":1.5,\"c\":123456789.125,\"d\":9223372036854775807}\n"
+    )
+    let odd: log.Fields = log.fields()
+        .double("nan", math.sqrt(-1.0))
+        .double("inf", 0.0 - math.log(0.0))
+        .double("neg", math.log(0.0))
+    assert(
+        j.render(log.INFO, "n", odd) ==
+        "{\"level\":\"INFO\",\"msg\":\"n\",\"nan\":\"NaN\",\"inf\":\"+Inf\",\"neg\":\"-Inf\"}\n"
+    )
+    assert(t.render(log.INFO, "n", odd) == "level=INFO msg=n nan=NaN inf=+Inf neg=-Inf\n")
+
+    // JSON values nest; exceptions go under "error".
+    let v: json.Value = jv("{\"ids\":[1,2],\"ok\":true}")
+    assert(
+        j.render(log.INFO, "j", log.fields().json("q", v)) ==
+        "{\"level\":\"INFO\",\"msg\":\"j\",\"q\":{\"ids\":[1,2],\"ok\":true}}\n"
+    )
+    assert(
+        t.render(log.INFO, "j", log.fields().json("q", v)) ==
+        "level=INFO msg=j q=\"{\\\"ids\\\":[1,2],\\\"ok\\\":true}\"\n"
+    )
+    let e: Exception = Exception("disk full")
+    assert(t.render(log.ERROR, "save failed", log.err(e)) == "level=ERROR msg=\"save failed\" error=\"disk full\"\n")
+
+    // Every JSON record is valid JSON.
+    let parsed: json.Value = jv(j.render(log.INFO, "a \"quoted\" msg\nwith a newline", f).trim())
+    assert(parsed["msg"].asString() == "a \"quoted\" msg\nwith a newline" && parsed["status"].asInt() == 200)
+
+    // The time: RFC 3339, UTC, to the millisecond, first.
+    let stamped: string = log.new().render(log.INFO, "t", log.none())
+    assert(stamped.startsWith("time=") && stamped.substring(28, 29) == "Z" && stamped.substring(15, 16) == "T")
+    assert(stamped.substring(24, 25) == "." && stamped.substring(29, stamped.len()) == " level=INFO msg=t\n")
+    let js: json.Value = jv(log.new().json().render(log.INFO, "t", log.none()).trim())
+    assert(js["time"].asString().len() == 24 && js["time"].asString().endsWith("Z"))
+}
+
+fn escaping(): void {
+    let t: log.Logger = plain()
+    let f: log.Fields = log.str("empty", "")
+        .str("space", "a b")
+        .str("eq", "a=b")
+        .str("quote", "say \"hi\"")
+        .str("slash", "c:\\dir")
+        .str("ctl", "a\tb\rc")
+        .str("utf8", "Grüße")
+        .str("bad key", "v")
+    assert(
+        t.render(log.INFO, "esc", f) ==
+        "level=INFO msg=esc empty=\"\" space=\"a b\" eq=\"a=b\" quote=\"say \\\"hi\\\"\" slash=\"c:\\\\dir\" ctl=\"a\\tb\\rc\" utf8=Grüße bad_key=v\n"
+    )
+
+    let back: json.Value = jv(t.json().render(log.INFO, "esc", f).trim())
+    assert(
+        back["quote"].asString() == "say \"hi\"" &&
+        back["ctl"].asString() == "a\tb\rc" &&
+        back["utf8"].asString() == "Grüße"
+    )
+    assert(back["bad key"].asString() == "v" && back["empty"].asString() == "")
+}
+
+fn levels(): void throws log.LogError {
+    assert(log.levelName(log.DEBUG) == "DEBUG" && log.levelName(log.ERROR) == "ERROR")
+    assert(log.levelName(log.INFO + 2) == "INFO+2" && log.levelName(log.ERROR + 4) == "ERROR+4")
+    assert(log.levelName(-6) == "DEBUG-2")
+    assert(
+        log.parseLevel("Debug") == log.DEBUG &&
+        log.parseLevel(" warning ") == log.WARN &&
+        log.parseLevel("error") == log.ERROR
+    )
+    assert(log.parseLevel("2") == 2 && log.parseLevel("-8") == -8)
+    let threw: bool = false
+    try {
+        log.parseLevel("loud")
+    } catch (e: log.LogError) {
+        threw = e.message.contains("loud")
+    }
+
+    assert(threw)
+
+    // Below the level, nothing is written.
+    let path: string = dir + "/levels.log"
+    let l: log.Logger = plain()
+        .toFile(path)
+        .level(log.WARN)
+    assert(!l.enabled(log.INFO) && l.enabled(log.WARN) && l.enabled(log.ERROR))
+    l.debug("no")
+    l.info("no")
+    l.warn("yes")
+    l.error("also")
+    l.log(log.WARN + 1, "between")
+    assert(file.read(path) == "level=WARN msg=yes\nlevel=ERROR msg=also\nlevel=WARN+1 msg=between\n")
+}
+
+fn files(): void throws log.LogError {
+    let path: string = dir + "/app.log"
+    let l: log.Logger = plain()
+        .json()
+        .toFile(path)
+    l.info("one", log.num("n", 1))
+    l.info("two", log.num("n", 2))
+    assert(
+        file.read(path) ==
+        "{\"level\":\"INFO\",\"msg\":\"one\",\"n\":1}\n{\"level\":\"INFO\",\"msg\":\"two\",\"n\":2}\n"
+    )
+
+    // Appends; it does not truncate.
+    let again: log.Logger = plain().toFile(path)
+    again.info("three")
+    assert(file.read(path).endsWith("\"n\":2}\nlevel=INFO msg=three\n"))
+    assert(file.mode(path) == "0644")
+    assert(l.writeError() == "")
+
+    let threw: string = ""
+    try {
+        plain().toFile("/no/such/dir/x.log")
+    } catch (e: log.LogError) {
+        threw = e.message
+    }
+
+    assert(threw.contains("/no/such/dir/x.log") && threw.contains("No such file"))
+}
+
+fn buffering(): void throws log.LogError {
+    // Held until the interval passes.
+    let path: string = dir + "/buffered.log"
+    let l: log.Logger = plain()
+        .toFile(path)
+        .buffered(65536, 100)
+    l.info("held")
+    assert(file.read(path) == "")
+    waitFor(path, "level=INFO msg=held\n", 2000)
+
+    // Or until flush.
+    let manual: string = dir + "/manual.log"
+    let m: log.Logger = plain()
+        .toFile(manual)
+        .buffered(65536, 0)
+    m.info("a")
+    m.info("b")
+    assert(file.read(manual) == "")
+    m.flush()
+    assert(file.read(manual) == "level=INFO msg=a\nlevel=INFO msg=b\n")
+
+    // Or until full: 300 bytes of buffer, records of 20 bytes.
+    let full: string = dir + "/full.log"
+    let small: log.Logger = plain()
+        .toFile(full)
+        .buffered(300, 0)
+    for (let i: int = 0; i < 20; i = i + 1) {
+        small.info("record", log.num("i", i))
+    }
+
+    let written: string = file.read(full)
+    assert(written.len() > 0 && written.len() < 20 * 25 && written.endsWith("\n"))
+    small.flush()
+    assert(file.read(full).split("\n").len() == 21)
+
+    // A record larger than the buffer goes straight through, in order.
+    let big: string = dir + "/big.log"
+    let b: log.Logger = plain()
+        .toFile(big)
+        .buffered(256, 0)
+    b.info("small")
+    let huge: string = repeated("x", 1000)
+    b.info(huge)
+    let lines: string[] = file.read(big).split("\n")
+    assert(lines[0] == "level=INFO msg=small" && lines[1] == "level=INFO msg=" + huge)
+
+    // At exit, what is buffered is written: a child logs and returns.
+    let exitPath: string = dir + "/exit.log"
+    let r: os.ExecResult = os.run(childArgs(["--child", "exit", exitPath]))
+    assert(r.exitCode == 0)
+    assert(file.read(exitPath) == "level=INFO msg=\"written at exit\"\n")
+
+    // And through os.exit.
+    let exitPath2: string = dir + "/exit2.log"
+    let r2: os.ExecResult = os.run(childArgs(["--child", "osexit", exitPath2]))
+    assert(r2.exitCode == 3)
+    assert(file.read(exitPath2) == "level=INFO msg=\"written at exit\"\n")
+}
+
+fn sampling(): void throws log.LogError {
+    let path: string = dir + "/sampled.log"
+    let l: log.Logger = plain()
+        .toFile(path)
+        .sample(3, 10, 60000)
+    for (let i: int = 0; i < 100; i = i + 1) {
+        l.info("hot", log.num("i", i))
+    }
+
+    // The first three, then the 10th after them: i = 0, 1, 2, 12, 22, ..., 92.
+    let kept: string[] = file.read(path)
+        .trim()
+        .split("\n")
+    assert(kept.len() == 12 && kept[3] == "level=INFO msg=hot i=12" && kept[11] == "level=INFO msg=hot i=92")
+    assert(l.dropped() == 88)
+
+    // Each message and level is counted apart; copies share the counts.
+    l.warn("hot")
+    l.info("cold")
+    let copy: log.Logger = l
+    copy.info("hot")
+    assert(file.read(path).trim().split("\n").len() == 14)
+
+    // A new window starts the count again.
+    let windowed: string = dir + "/window.log"
+    let w: log.Logger = plain()
+        .toFile(windowed)
+        .sample(1, 0, 100)
+    w.info("tick")
+    w.info("tick")
+    time.sleep(150)
+    w.info("tick")
+    assert(file.read(windowed) == "level=INFO msg=tick\nlevel=INFO msg=tick\n")
+}
+
+fn environment(): void {
+    let r: os.ExecResult = os.run(childArgs(["LOG_LEVEL=debug", "LOG_FORMAT=json", "--child", "env", "-"]))
+    assert(r.exitCode == 0)
+    let lines: string[] = records(r.error)
+    assert(lines.len() == 2)
+    let first: json.Value = jv(lines[0])
+    assert(first["level"].asString() == "DEBUG" && first["msg"].asString() == "from env")
+    assert(jv(lines[1])["level"].asString() == "INFO")
+
+    let quiet: os.ExecResult = os.run(childArgs(["LOG_LEVEL=warn", "--child", "env", "-"]))
+    assert(quiet.exitCode == 0 && records(quiet.error).len() == 0)
+
+    let bad: os.ExecResult = os.run(childArgs(["LOG_FORMAT=xml", "--child", "env", "-"]))
+    assert(bad.exitCode == 2 && bad.output.contains("LOG_FORMAT must be text or json"))
+
+    // stdout and stderr go where they say.
+    let out: os.ExecResult = os.run(childArgs(["LOG_LEVEL=", "LOG_FORMAT=", "--child", "stdout", "-"]))
+    assert(out.output.endsWith("level=INFO msg=\"to stdout\"\n") && records(out.error).len() == 0)
+}
+
+// Eight threads, one file: every line whole, none lost.
+fn threads(): void throws log.LogError {
+    let path: string = dir + "/threads.log"
+    let l: log.Logger = log.new()
+        .json()
+        .toFile(path)
+    threaded(l, path)
+
+    let bpath: string = dir + "/threads-buffered.log"
+    let b: log.Logger = log.new()
+        .json()
+        .toFile(bpath)
+        .buffered(4096, 5)
+    threaded(b, bpath)
+}
+
+fn threaded(l: log.Logger, path: string): void throws log.LogError {
+    let tasks: int = 8
+    let each: int = 2000
+    let t0 = spawn writer(l, 0, each)
+    let t1 = spawn writer(l, 1, each)
+    let t2 = spawn writer(l, 2, each)
+    let t3 = spawn writer(l, 3, each)
+    let t4 = spawn writer(l, 4, each)
+    let t5 = spawn writer(l, 5, each)
+    let t6 = spawn writer(l, 6, each)
+    let t7 = spawn writer(l, 7, each)
+    let finished: int =
+        receive(t0) + receive(t1) + receive(t2) + receive(t3) + receive(t4) + receive(t5) + receive(t6) + receive(t7)
+    assert(finished == 28)
+    l.flush()
+    let counts: int[] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let lines: string[] = file.read(path)
+        .trim()
+        .split("\n")
+    assert(lines.len() == tasks * each)
+    foreach (lines as line) {
+        let v: json.Value = jv(line)
+        assert(v["msg"].asString() == "work" && v["pad"].asString().len() == 100)
+        let t: int = v["thread"].asInt()
+        counts[t] = counts[t] + 1
+    }
+
+    foreach (counts as c) {
+        assert(c == each)
+    }
+}
+
+fn writer(l: log.Logger, t: int, each: int): int {
+    let pad: string = repeated("p", 100)
+    for (let i: int = 0; i < each; i = i + 1) {
+        l.info("work", log.num("thread", t).int("i", i).str("pad", pad))
+    }
+
+    return t
+}
+
+// The child modes.
+fn child(mode: string, path: string): void {
+    try {
+        if (mode == "exit" || mode == "osexit") {
+            let l: log.Logger = plain()
+                .toFile(path)
+                .buffered(65536, 0)
+            l.info("written at exit")
+            if (mode == "osexit") {
+                os.exit(3)
+            }
+        } else if (mode == "env") {
+            let l: log.Logger = log.fromEnv().withoutTime()
+            l.debug("from env")
+            l.info("and info")
+        } else if (mode == "stdout") {
+            plain()
+                .toStdout()
+                .info("to stdout")
+        }
+    } catch (e: log.LogError) {
+        fmt.println(e.message)
+        os.exit(2)
+    }
+}
+
+// The cost of one record: JSON, four fields, to a file.
+fn bench(): void {
+    let n: int = 200000
+    try {
+        let sync: log.Logger = log.new()
+            .json()
+            .toFile(dir + "/bench-sync.log")
+        report("sync, file", sync, n)
+        let buffered: log.Logger = log.new()
+            .json()
+            .toFile(dir + "/bench-buffered.log")
+            .buffered(262144, 200)
+        report("buffered, file", buffered, n)
+        let dropped: log.Logger = log.new()
+            .json()
+            .level(log.WARN)
+            .toFile(dir + "/bench-off.log")
+        report("below level", dropped, n)
+    } catch (e: log.LogError) {
+        fmt.println("bench failed: " + e.message)
+        os.exit(1)
+    }
+}
+
+fn report(label: string, l: log.Logger, n: int): void throws log.LogError {
+    let started: long = time.nowNs()
+    for (let i: int = 0; i < n; i = i + 1) {
+        l.info("request done", log.str("path", "/api/users").int("status", 200).ms("took", 12).bool("cached", true))
+    }
+
+    l.flush()
+    let ns: long = (time.nowNs() - started) / num.toLong(n)
+    fmt.println("${label}: ${ns} ns/record")
+}
+
+// The log records in a child's stderr, without what a leak checker adds.
+fn records(stderr: string): string[] {
+    let out: string[] = []
+    foreach (stderr.split("\n") as line) {
+        if (line.startsWith("{") || line.startsWith("level=")) {
+            out.push(line)
+        }
+    }
+
+    return out
+}
+
+// This binary as a child, given NAME=value settings and then its arguments.
+// Leak checkers the parent runs under are not passed on: their reports would
+// be read as the child's output.
+fn childArgs(args: string[]): string[] {
+    let out: string[] = ["env", "-u", "DEX_MEM_LEAKS", "-u", "DEX_MEM_CHECK", "-u", "MallocStackLogging"]
+    let i: int = 0
+    while (i < args.len() && args[i].contains("=")) {
+        out.push(args[i])
+        i = i + 1
+    }
+
+    out.push(SELF)
+    while (i < args.len()) {
+        out.push(args[i])
+        i = i + 1
+    }
+
+    return out
+}
+
+fn waitFor(path: string, want: string, ms: int): void {
+    let waited: int = 0
+    while (file.read(path) != want && waited < ms) {
+        time.sleep(10)
+        waited = waited + 10
+    }
+
+    assert(file.read(path) == want)
+}
+
+fn repeated(s: string, n: int): string {
+    let b = StringBuilder()
+    for (let i: int = 0; i < n; i = i + 1) {
+        b.append(s)
+    }
+
+    return b.toString()
+}
+
+fn jv(text: string): json.Value {
+    let v: json.Value = json.decode(text)
+    return v
+}

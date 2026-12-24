@@ -1,0 +1,521 @@
+// vector's tests. VECTOR_ONLY=<group> runs one group; VECTOR_BENCH=1 adds a
+// benchmark at 100,000 vectors.
+//
+//     dex run vector_test.dx
+import "fmt"
+import "math"
+import "num"
+import "os"
+import "str"
+import "time"
+import "github.com/ensamuel7/dex-modules/vector"
+
+let seed: long[] = [12345]
+let scratch: string = "build"
+
+fn main(): void {
+    let only: string = os.env("VECTOR_ONLY")
+    let groups: string[] = ["basics", "metrics", "recall", "removal", "files", "filter", "pgvector", "threads"]
+    if (!os.env("VECTOR_BENCH").isEmpty()) {
+        groups.push("bench")
+    }
+
+    foreach (groups as g) {
+        if (!only.isEmpty() && only != g) {
+            continue
+        }
+
+        let started: long = time.now()
+        try {
+            group(g)
+        } catch (e: Exception) {
+            fmt.println("FAIL ${g}: ${e.message}")
+            os.exit(1)
+        }
+
+        fmt.println("ok   ${g} (${time.now() - started} ms)")
+    }
+}
+
+fn group(g: string): void throws vector.VectorError {
+    if (g == "basics") {
+        basics()
+    } else if (g == "metrics") {
+        metricsAgree()
+    } else if (g == "recall") {
+        recallGroup()
+    } else if (g == "removal") {
+        removal()
+    } else if (g == "files") {
+        files()
+    } else if (g == "filter") {
+        filtering()
+    } else if (g == "pgvector") {
+        pgvector()
+    } else if (g == "threads") {
+        threads()
+    } else if (g == "bench") {
+        bench()
+    }
+}
+
+fn basics(): void throws vector.VectorError {
+    let idx: vector.Index = vector.index(3, vector.L2)
+    assert(idx.len() == 0 && idx.dim() == 3 && idx.metric() == vector.L2 && idx.ef() == 64)
+    assert(idx.search([1.0, 2.0, 3.0], 5).len() == 0)
+
+    idx.add("a", [0.0, 0.0, 0.0], "origin")
+    idx.add("b", [1.0, 0.0, 0.0])
+    idx.add("c", [0.0, 5.0, 0.0], "far")
+    assert(idx.len() == 3 && idx.has("a") && !idx.has("z"))
+    assert(idx.payloadOf("a") == "origin" && idx.payloadOf("b") == "" && idx.payloadOf("z") == "")
+    let got: double[] = idx.get("c")
+    assert(got.len() == 3 && got[1] == 5.0)
+    assert(idx.get("z").len() == 0)
+
+    let hits: vector.Hit[] = idx.search([0.9, 0.1, 0.0], 2)
+    assert(hits.len() == 2 && hits[0].id == "b" && hits[1].id == "a")
+    assert(hits[1].payload == "origin")
+    assert(near(hits[0].distance, math.sqrt(0.02)) && near(hits[0].score, -hits[0].distance))
+
+    // k larger than the index; k of zero.
+    assert(idx.search([0.0, 0.0, 0.0], 10).len() == 3)
+    assert(idx.search([0.0, 0.0, 0.0], 0).len() == 0)
+
+    // Adding an id again replaces it.
+    idx.add("c", [1.1, 0.0, 0.0], "moved")
+    assert(idx.len() == 3 && idx.removed() == 1)
+    let moved: vector.Hit[] = idx.search([1.0, 0.0, 0.0], 2)
+    assert(moved[0].id == "b" && moved[1].id == "c" && moved[1].payload == "moved")
+
+    // Mistakes.
+    assert(code(fn(): void {
+        idx.add("d", [1.0, 2.0], "")
+    }) == vector.DIMENSION)
+    assert(code(fn(): void {
+        idx.search([1.0], 1)
+    }) == vector.DIMENSION)
+    assert(code(fn(): void {
+        idx.add("nan", [0.0, math.sqrt(-1.0), 1.0], "")
+    }) == vector.ARGUMENT)
+    assert(code(fn(): void {
+        vector.index(0, vector.L2)
+    }) == vector.ARGUMENT)
+    assert(code(fn(): void {
+        vector.index(4, 9)
+    }) == vector.ARGUMENT)
+    assert(code(fn(): void {
+        vector.indexWith(4, vector.L2, vector.options().withM(1))
+    }) == vector.ARGUMENT)
+    assert(idx.len() == 3)
+
+    idx.setEf(10)
+    assert(idx.ef() == 10)
+    idx.setEf(0)
+    assert(idx.ef() == 10)
+
+    // Unicode ids and payloads, and an empty id.
+    idx.add("ünïcødé", [3.0, 3.0, 3.0], "naïve café")
+    idx.add("", [4.0, 4.0, 4.0], "empty id")
+    assert(idx.search([3.0, 3.0, 3.0], 1)[0].payload == "naïve café")
+    assert(idx.has("") && idx.payloadOf("") == "empty id")
+}
+
+// Scores and distances agree with the arithmetic helpers, for each metric.
+fn metricsAgree(): void throws vector.VectorError {
+    let a: double[] = [0.3, -1.2, 2.5, 0.0, 4.0]
+    let b: double[] = [1.0, 0.5, -0.5, 2.0, 1.5]
+    assert(near(vector.dot(a, b), 0.3 - 0.6 - 1.25 + 0.0 + 6.0))
+    assert(near(vector.l2(a, a), 0.0) && near(vector.cosine(a, a), 1.0))
+    assert(vector.cosine(a, [0.0, 0.0, 0.0, 0.0, 0.0]) == 0.0)
+    let unit: double[] = vector.normalize(a)
+    assert(near(vector.dot(unit, unit), 1.0))
+    assert(vector.normalize([0.0, 0.0]).len() == 2)
+    assert(code(fn(): void {
+        vector.dot([1.0], [1.0, 2.0])
+    }) == vector.DIMENSION)
+
+    let cos: vector.Index = vector.index(5, vector.COSINE)
+    cos.add("b", b)
+    let hc: vector.Hit = cos.search(a, 1)[0]
+    assert(near(hc.score, vector.cosine(a, b)) && near(hc.distance, 1.0 - vector.cosine(a, b)))
+    // Stored normalized.
+    assert(near(vector.dot(cos.get("b"), cos.get("b")), 1.0))
+
+    let euclid: vector.Index = vector.index(5, vector.L2)
+    euclid.add("b", b)
+    let he: vector.Hit = euclid.search(a, 1)[0]
+    assert(near(he.distance, vector.l2(a, b)) && near(he.score, -vector.l2(a, b)))
+
+    let ip: vector.Index = vector.index(5, vector.DOT)
+    ip.add("b", b)
+    let hd: vector.Hit = ip.search(a, 1)[0]
+    assert(near(hd.distance, -vector.dot(a, b)) && near(hd.score, vector.dot(a, b)))
+}
+
+// The graph finds what comparing with every vector finds.
+fn recallGroup(): void throws vector.VectorError {
+    let metrics: int[] = [vector.L2, vector.COSINE, vector.DOT]
+    foreach (metrics as m) {
+        let idx: vector.Index = vector.index(48, m)
+        fill(idx, 3000, 48, m == vector.DOT)
+        let r: double = recall(idx, 48, 100, 10, 0)
+        if (r < 0.95) {
+            fmt.println("metric ${m}: recall@10 ${r}")
+            assert(false)
+        }
+    }
+
+    // Wider searches find more.
+    let idx: vector.Index = vector.indexWith(32, vector.L2, vector.options().withM(8).withEfConstruction(40))
+    fill(idx, 3000, 32, false)
+    let narrow: double = recall(idx, 32, 100, 10, 10)
+    let wide: double = recall(idx, 32, 100, 10, 200)
+    assert(wide >= narrow && wide > 0.97)
+
+    // The same seed builds the same graph.
+    let x: vector.Index = vector.indexWith(16, vector.L2, vector.options().withSeed(7))
+    let y: vector.Index = vector.indexWith(16, vector.L2, vector.options().withSeed(7))
+    seed[0] = 99
+    fill(x, 500, 16, false)
+    seed[0] = 99
+    fill(y, 500, 16, false)
+    let q: double[] = randomVector(16, false)
+    let hx: vector.Hit[] = x.searchWith(q, 10, 10)
+    let hy: vector.Hit[] = y.searchWith(q, 10, 10)
+    for (let i: int = 0; i < 10; i = i + 1) {
+        assert(hx[i].id == hy[i].id)
+    }
+}
+
+fn removal(): void throws vector.VectorError {
+    let idx: vector.Index = vector.index(24, vector.COSINE)
+    fill(idx, 2000, 24, false)
+    for (let i: int = 0; i < 2000; i = i + 2) {
+        assert(idx.remove("v${i}"))
+    }
+
+    assert(!idx.remove("v0") && !idx.has("v0") && idx.has("v1"))
+    assert(idx.len() == 1000 && idx.removed() == 1000)
+    for (let q: int = 0; q < 50; q = q + 1) {
+        foreach (idx.search(randomVector(24, false), 10) as h) {
+            let n: int = str.toInt(h.id.substring(1, h.id.len()))
+            assert(n % 2 == 1)
+        }
+    }
+
+    assert(recall(idx, 24, 50, 10, 0) > 0.9)
+    idx.compact()
+    assert(idx.len() == 1000 && idx.removed() == 0 && idx.has("v1") && !idx.has("v0"))
+    assert(recall(idx, 24, 50, 10, 0) > 0.95)
+
+    // Remove everything: searches find nothing, and adding works again.
+    for (let i: int = 1; i < 2000; i = i + 2) {
+        idx.remove("v${i}")
+    }
+
+    assert(idx.len() == 0 && idx.search(randomVector(24, false), 5).len() == 0)
+    idx.add("back", randomVector(24, false), "")
+    assert(idx.search(randomVector(24, false), 5)[0].id == "back")
+    idx.compact()
+    assert(idx.len() == 1 && idx.search(randomVector(24, false), 5)[0].id == "back")
+}
+
+fn files(): void throws vector.VectorError {
+    let path: string = scratch + "/test.vec"
+    let idx: vector.Index = vector.indexWith(20, vector.COSINE, vector.options().withEf(80))
+    fill(idx, 1500, 20, false)
+    idx.remove("v3")
+    idx.add("v4", randomVector(20, false), "replaced")
+    idx.save(path)
+
+    let back: vector.Index = vector.load(path)
+    assert(back.len() == idx.len() && back.dim() == 20 && back.metric() == vector.COSINE && back.ef() == 80)
+    assert(!back.has("v3") && back.payloadOf("v4") == "replaced" && back.removed() == idx.removed())
+    for (let q: int = 0; q < 20; q = q + 1) {
+        let v: double[] = randomVector(20, false)
+        let a: vector.Hit[] = idx.search(v, 10)
+        let b: vector.Hit[] = back.search(v, 10)
+        assert(a.len() == b.len())
+        for (let i: int = 0; i < a.len(); i = i + 1) {
+            assert(a[i].id == b[i].id && a[i].distance == b[i].distance)
+        }
+    }
+
+    // It keeps working after loading.
+    back.add("new", randomVector(20, false), "")
+    back.compact()
+    assert(back.has("new") && back.removed() == 0)
+
+    // An empty index round-trips.
+    vector.index(4, vector.L2).save(scratch + "/empty.vec")
+    assert(vector.load(scratch + "/empty.vec").len() == 0)
+
+    assert(code(fn(): void {
+        vector.load(scratch + "/missing.vec")
+    }) == vector.IO)
+    assert(code(fn(): void {
+        vector.index(4, vector.L2).save("/nonexistent-dir/x.vec")
+    }) == vector.IO)
+
+    // Not an index, and an index cut short.
+    os.run(["sh", "-c", "echo hello > ${scratch}/junk.vec; head -c 5000 ${path} > ${scratch}/cut.vec"])
+    assert(code(fn(): void {
+        vector.load(scratch + "/junk.vec")
+    }) == vector.FORMAT)
+    assert(code(fn(): void {
+        vector.load(scratch + "/cut.vec")
+    }) == vector.FORMAT)
+}
+
+fn filtering(): void throws vector.VectorError {
+    let idx: vector.Index = vector.index(16, vector.L2)
+    for (let i: int = 0; i < 1000; i = i + 1) {
+        let tenant: string = "t" + str.fromInt(i % 50)
+        idx.add("v${i}", randomVector(16, false), tenant)
+    }
+
+    let q: double[] = randomVector(16, false)
+    let mine: vector.Hit[] = idx.searchWhere(q, 5, fn(h: vector.Hit): bool {
+        return h.payload == "t7"
+    })
+    assert(mine.len() == 5)
+    foreach (mine as h) {
+        assert(h.payload == "t7")
+    }
+
+    // Matches the exact answer restricted to the tenant.
+    let exact: vector.Hit[] = idx.exact(q, 1000)
+    let want: string[] = []
+    foreach (exact as h) {
+        if (h.payload == "t7" && want.len() < 5) {
+            want.push(h.id)
+        }
+    }
+
+    assert(mine[0].id == want[0])
+
+    // Fewer matches than k: all of them.
+    let rare: vector.Hit[] = idx.searchWhere(q, 50, fn(h: vector.Hit): bool {
+        return h.id == "v1" || h.id == "v2"
+    })
+    assert(rare.len() == 2)
+}
+
+fn pgvector(): void throws vector.VectorError {
+    assert(vector.literal([1.0, -2.5, 0.125]) == "[1,-2.5,0.125]")
+    assert(vector.literal([]) == "[]")
+    let v: double[] = vector.parse(" [1, -2.5,3e-2 ,0.125] ")
+    assert(v.len() == 4 && v[1] == -2.5 && v[2] == 0.03)
+    assert(vector.parse("[]").len() == 0)
+    let precise: double[] = [0.1, 1.0 / 3.0, 123456.789]
+    let round: double[] = vector.parse(vector.literal(precise))
+    for (let i: int = 0; i < 3; i = i + 1) {
+        assert(round[i] == precise[i])
+    }
+
+    assert(code(fn(): void {
+        vector.parse("1,2")
+    }) == vector.ARGUMENT)
+    assert(code(fn(): void {
+        vector.parse("[1,x]")
+    }) == vector.ARGUMENT)
+    assert(
+        vector.operator(vector.COSINE) == "<=>" &&
+        vector.operator(vector.L2) == "<->" &&
+        vector.operator(vector.DOT) == "<#>"
+    )
+    assert(vector.opsClass(vector.COSINE) == "vector_cosine_ops" && vector.opsClass(vector.DOT) == "vector_ip_ops")
+}
+
+// Searches on four threads while adds and removes go on.
+fn threads(): void throws vector.VectorError {
+    let idx: vector.Index = vector.index(32, vector.COSINE)
+    fill(idx, 1000, 32, false)
+    let a = spawn searcher(idx, 1)
+    let b = spawn searcher(idx, 2)
+    let c = spawn searcher(idx, 3)
+    let d = spawn searcher(idx, 4)
+    for (let i: int = 1000; i < 2000; i = i + 1) {
+        idx.add("v${i}", randomVector(32, false), "")
+        if (i % 3 == 0) {
+            idx.remove("v${i - 500}")
+        }
+    }
+
+    let found: int = receive(a) + receive(b) + receive(c) + receive(d)
+    assert(found == 4 * 300 * 5)
+    assert(idx.len() == 2000 - 334 + 1)
+}
+
+fn searcher(idx: vector.Index, id: int): int {
+    let s: long = num.toLong(id) * 7919
+    let found: int = 0
+    for (let q: int = 0; q < 300; q = q + 1) {
+        let v: double[] = []
+        for (let i: int = 0; i < 32; i = i + 1) {
+            s = (s * 1103515245 + 12345) % 2147483648
+            v.push(num.toDouble(s) / 1073741824.0 - 1.0)
+        }
+
+        try {
+            found = found + idx.search(v, 5).len()
+        } catch (e: vector.VectorError) {
+            return -1
+        }
+    }
+
+    return found
+}
+
+// Embedding-like data: 16 hidden factors projected to dim dimensions, plus a
+// little noise. Uniform noise in 128 dimensions would be far harder than any
+// real embedding, and say little about how the index does on one.
+fn bench(): void throws vector.VectorError {
+    let n: int = 100000
+    let dim: int = 128
+    let basis: double[] = []
+    for (let i: int = 0; i < 16 * dim; i = i + 1) {
+        basis.push(next() * 2.0 - 1.0)
+    }
+
+    let idx: vector.Index = vector.index(dim, vector.COSINE)
+    let t0: long = time.nowNs()
+    for (let i: int = 0; i < n; i = i + 1) {
+        idx.add("v${i}", embedding(basis, dim), "")
+    }
+
+    let built: long = time.nowNs() - t0
+    fmt.println("  build: ${n} x ${dim} in ${built / 1000000} ms (${built / num.toLong(n) / 1000} us per add)")
+
+    let queries: int = 1000
+    let t1: long = time.nowNs()
+    for (let i: int = 0; i < queries; i = i + 1) {
+        idx.search(embedding(basis, dim), 10)
+    }
+
+    let searched: long = time.nowNs() - t1
+    fmt.println("  search k=10, ef 64: ${searched / num.toLong(queries) / 1000} us per query")
+    let t2: long = time.nowNs()
+    for (let i: int = 0; i < 20; i = i + 1) {
+        idx.exact(embedding(basis, dim), 10)
+    }
+
+    let scanned: long = (time.nowNs() - t2) / 20
+    fmt.println("  exact k=10: ${scanned / 1000} us per query, ${scanned / num.toLong(n)} ns per distance")
+    let efs: int[] = [16, 64, 200]
+    foreach (efs as ef) {
+        let found: int = 0
+        for (let q: int = 0; q < 100; q = q + 1) {
+            let v: double[] = embedding(basis, dim)
+            let want: string[] = []
+            foreach (idx.exact(v, 10) as h) {
+                want.push(h.id)
+            }
+
+            foreach (idx.searchWith(v, 10, ef) as h) {
+                if (want.contains(h.id)) {
+                    found = found + 1
+                }
+            }
+        }
+
+        fmt.println("  recall@10, ef ${ef}: ${num.toDouble(found) / 1000.0}")
+    }
+
+    let t3: long = time.nowNs()
+    idx.save(scratch + "/bench.vec")
+    let saved: long = time.nowNs() - t3
+    let t4: long = time.nowNs()
+    vector.load(scratch + "/bench.vec")
+    fmt.println("  save ${saved / 1000000} ms, load ${(time.nowNs() - t4) / 1000000} ms")
+}
+
+fn embedding(basis: double[], dim: int): double[] {
+    let factors: double[] = []
+    for (let f: int = 0; f < 16; f = f + 1) {
+        factors.push(next() * 2.0 - 1.0)
+    }
+
+    let v: double[] = []
+    for (let i: int = 0; i < dim; i = i + 1) {
+        let x: double = (next() - 0.5) * 0.1
+        for (let f: int = 0; f < 16; f = f + 1) {
+            x = x + factors[f] * basis[f * dim + i]
+        }
+
+        v.push(x)
+    }
+
+    return v
+}
+
+// Helpers.
+
+fn fill(idx: vector.Index, n: int, dim: int, scaled: bool): void throws vector.VectorError {
+    for (let i: int = 0; i < n; i = i + 1) {
+        idx.add("v${i}", randomVector(dim, scaled), "")
+    }
+}
+
+// Clustered data, as embeddings are: a few centres, points scattered near them.
+fn randomVector(dim: int, scaled: bool): double[] {
+    let centre: int = num.toInt(next() * 8.0)
+    let v: double[] = []
+    for (let i: int = 0; i < dim; i = i + 1) {
+        let c: double = 0.0
+        if ((i + centre) % 8 == 0) {
+            c = 2.0
+        }
+
+        v.push(c + next() * 2.0 - 1.0)
+    }
+
+    if (scaled) {
+        return vector.normalize(v)
+    }
+
+    return v
+}
+
+// The share of the true k nearest the graph finds, over some queries.
+fn recall(idx: vector.Index, dim: int, queries: int, k: int, ef: int): double throws vector.VectorError {
+    let found: int = 0
+    for (let q: int = 0; q < queries; q = q + 1) {
+        let v: double[] = randomVector(dim, false)
+        let truth: vector.Hit[] = idx.exact(v, k)
+        let got: vector.Hit[] = idx.searchWith(v, k, ef)
+        let want: string[] = []
+        foreach (truth as h) {
+            want.push(h.id)
+        }
+
+        foreach (got as h) {
+            if (want.contains(h.id)) {
+                found = found + 1
+            }
+        }
+    }
+
+    return num.toDouble(found) / num.toDouble(queries * k)
+}
+
+fn next(): double {
+    seed[0] = (seed[0] * 1103515245 + 12345) % 2147483648
+    return num.toDouble(seed[0]) / 2147483648.0
+}
+
+fn near(a: double, b: double): bool {
+    return math.abs(a - b) < 0.0001
+}
+
+// The code of the VectorError f throws, or 0.
+fn code(f: fn(): void): int {
+    try {
+        f()
+    } catch (e: vector.VectorError) {
+        return e.code
+    }
+
+    return 0
+}

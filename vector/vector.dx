@@ -1,0 +1,481 @@
+// vector: similarity search over embeddings, in process. An HNSW index finds
+// the nearest vectors to a query in well under a millisecond at a million
+// vectors, so semantic search and retrieval for a model need no separate
+// vector database. Helpers for pgvector cover the case where the vectors live
+// in Postgres instead.
+//
+//     let idx: vector.Index = vector.index(768, vector.COSINE)
+//     idx.add("doc-1", embedding, "The text it came from")
+//     foreach (idx.search(query, 5) as hit) {
+//         fmt.println("${hit.id} ${hit.score}: ${hit.payload}")
+//     }
+import "math"
+import "num"
+import "str"
+
+external module vx {
+    include "vector_shim.h"
+
+    type VxIndex closed by "vector_shim_free"
+    type VxHits closed by "vector_shim_hits_free"
+
+    fn create(dim: int, metric: int, m: int, efConstruction: int, ef: int, seed: long): VxIndex? = "vector_shim_new"
+    fn lastError(): string = "vector_shim_last_error"
+    fn format(d: double): string = "vector_shim_format"
+    fn stageBegin(n: int): int = "vector_shim_stage_begin"
+    fn stage(i: int, x: double): void = "vector_shim_stage"
+    fn staged(i: int): double = "vector_shim_staged"
+    fn add(x: VxIndex, key: string, payload: string): int = "vector_shim_add"
+    fn remove(x: VxIndex, key: string): int = "vector_shim_remove"
+    fn has(x: VxIndex, key: string): int = "vector_shim_has"
+    fn len(x: VxIndex): long = "vector_shim_len"
+    fn nodes(x: VxIndex): long = "vector_shim_nodes"
+    fn dim(x: VxIndex): int = "vector_shim_dim"
+    fn metric(x: VxIndex): int = "vector_shim_metric"
+    fn setEf(x: VxIndex, ef: int): void = "vector_shim_set_ef"
+    fn getEf(x: VxIndex): int = "vector_shim_get_ef"
+    fn get(x: VxIndex, key: string): int = "vector_shim_get"
+    fn payload(x: VxIndex, key: string): owned string = "vector_shim_payload"
+    fn search(x: VxIndex, k: int, ef: int, exact: int): VxHits? = "vector_shim_search"
+    fn hitsLen(h: VxHits): int = "vector_shim_hits_len"
+    fn hitKey(h: VxHits, i: int): string = "vector_shim_hits_key"
+    fn hitPayload(h: VxHits, i: int): string = "vector_shim_hits_payload"
+    fn hitDistance(h: VxHits, i: int): double = "vector_shim_hits_distance"
+    fn compact(x: VxIndex): int = "vector_shim_compact"
+    fn save(x: VxIndex, path: string): int = "vector_shim_save"
+    fn load(path: string): VxIndex? = "vector_shim_load"
+}
+
+// Distance metrics.
+const L2: int = 1 // euclidean distance
+const COSINE: int = 2 // cosine distance, 1 - cosine similarity; vectors are normalized when stored
+const DOT: int = 3 // negative inner product, for vectors already normalized or where magnitude matters
+
+// VectorError.code.
+const DIMENSION: int = 1 // a vector of the wrong length
+const ARGUMENT: int = 2 // a setting out of range, a NaN in a vector
+const IO: int = 3 // a file that cannot be read or written
+const FORMAT: int = 4 // a file that is not an index, or is corrupt
+const MEMORY: int = 5 // out of memory
+
+struct VectorError(message: string, code: int) {}
+
+// One result: the id it was added under, what was stored with it, and how near
+// it is. distance is pgvector's (<-> for L2, <=> for cosine, <#> for dot), lower
+// is nearer; score is higher-is-better: cosine similarity, the inner product, or
+// the negated euclidean distance.
+struct Hit {
+    id: string
+    payload: string
+    distance: double
+    score: double
+}
+
+// How an index is built: m links per node (more is more accurate and more
+// memory), efConstruction how widely an insert looks for neighbours, ef how
+// widely a search looks. options() suits embeddings of a few hundred to a few
+// thousand dimensions.
+struct Options {
+    m: int
+    efConstruction: int
+    ef: int
+    seed: long
+
+    fn withM(m: int): Options {
+        return Options { m: m, efConstruction: self.efConstruction, ef: self.ef, seed: self.seed }
+    }
+
+    fn withEfConstruction(ef: int): Options {
+        return Options { m: self.m, efConstruction: ef, ef: self.ef, seed: self.seed }
+    }
+
+    fn withEf(ef: int): Options {
+        return Options { m: self.m, efConstruction: self.efConstruction, ef: ef, seed: self.seed }
+    }
+
+    // Levels are drawn from the seed, so the same adds build the same graph.
+    fn withSeed(seed: long): Options {
+        return Options { m: self.m, efConstruction: self.efConstruction, ef: self.ef, seed: seed }
+    }
+}
+
+// m 16, efConstruction 200, ef 64, seed 42.
+fn options(): Options {
+    return Options { m: 16, efConstruction: 200, ef: 64, seed: 42 }
+}
+
+struct Index {
+    private h: VxIndex
+
+    // Add a vector under id, replacing the one already there. payload is
+    // returned with each hit: the text it came from, a JSON document, a row id.
+    fn add(id: string, v: double[], payload: string = ""): void throws VectorError {
+        stageVector(v)
+        if (vx.add(self.h, id, payload) != 0) {
+            throw failure()
+        }
+    }
+
+    // Remove id; false when it was not there. Its node stays in the graph as a
+    // waypoint until compact.
+    fn remove(id: string): bool {
+        return vx.remove(self.h, id) == 1
+    }
+
+    fn has(id: string): bool {
+        return vx.has(self.h, id) == 1
+    }
+
+    // The vectors in the index.
+    fn len(): long {
+        return vx.len(self.h)
+    }
+
+    fn dim(): int {
+        return vx.dim(self.h)
+    }
+
+    fn metric(): int {
+        return vx.metric(self.h)
+    }
+
+    // A stored vector, as float32 makes it (normalized, for COSINE); [] when id
+    // is not there.
+    fn get(id: string): double[] {
+        let n: int = vx.get(self.h, id)
+        let out: double[] = []
+        for (let i: int = 0; i < n; i = i + 1) {
+            out.push(vx.staged(i))
+        }
+
+        return out
+    }
+
+    // What was stored with id, "" when it is not there.
+    fn payloadOf(id: string): string {
+        return vx.payload(self.h, id)
+    }
+
+    // The k nearest vectors to the query, nearest first.
+    fn search(query: double[], k: int): Hit[] throws VectorError {
+        return self.find(query, k, 0, false)
+    }
+
+    // The same, looking ef candidates wide: higher finds the true nearest more
+    // often and costs more. ef below k is raised to k.
+    fn searchWith(query: double[], k: int, ef: int): Hit[] throws VectorError {
+        return self.find(query, k, ef, false)
+    }
+
+    // The k nearest by comparing with every vector: always right, and linear in
+    // the size of the index. For small indexes, and for measuring recall.
+    fn exact(query: double[], k: int): Hit[] throws VectorError {
+        return self.find(query, k, 0, true)
+    }
+
+    // The k nearest that keep accepts, such as those of one tenant. The search
+    // widens until it has k or has looked at every vector.
+    fn searchWhere(query: double[], k: int, keep: fn(Hit): bool): Hit[] throws VectorError {
+        let out: Hit[] = []
+        let total: long = self.len()
+        let want: int = k * 4
+        if (want < 32) {
+            want = 32
+        }
+
+        while (true) {
+            out = []
+            let hits: Hit[] = self.find(query, want, want, false)
+            foreach (hits as h) {
+                if (out.len() < k && keep(h)) {
+                    out.push(h)
+                }
+            }
+
+            if (out.len() >= k || num.toLong(hits.len()) >= total || hits.len() < want) {
+                return out
+            }
+
+            want = want * 4
+        }
+
+        return out
+    }
+
+    // The ef searches use when none is given.
+    fn setEf(ef: int): void {
+        vx.setEf(self.h, ef)
+    }
+
+    fn ef(): int {
+        return vx.getEf(self.h)
+    }
+
+    // Removed vectors waiting for compact to reclaim them.
+    fn removed(): long {
+        return vx.nodes(self.h) - vx.len(self.h)
+    }
+
+    // Rebuild the graph without removed vectors. It holds the index for the
+    // rebuild, so run it when removed() has grown to a good part of len().
+    fn compact(): void throws VectorError {
+        if (vx.compact(self.h) != 0) {
+            throw failure()
+        }
+    }
+
+    // Write the index to path, through a temporary file renamed into place, so
+    // a crash never leaves half a file. The format is this machine's byte order.
+    fn save(path: string): void throws VectorError {
+        if (vx.save(self.h, path) != 0) {
+            throw VectorError(vx.lastError(), IO)
+        }
+    }
+
+    private fn find(query: double[], k: int, ef: int, exact: bool): Hit[] throws VectorError {
+        stageVector(query)
+        let mode: int = 0
+        if (exact) {
+            mode = 1
+        }
+
+        let r: VxHits? = vx.search(self.h, k, ef, mode)
+        if (r == null) {
+            throw failure()
+        }
+
+        let m: int = self.metric()
+        let out: Hit[] = []
+        let n: int = vx.hitsLen(r)
+        for (let i: int = 0; i < n; i = i + 1) {
+            let d: double = vx.hitDistance(r, i)
+            let score: double = -d
+            if (m == COSINE) {
+                score = 1.0 - d
+            }
+
+            out.push(Hit { id: vx.hitKey(r, i), payload: vx.hitPayload(r, i), distance: d, score: score })
+        }
+
+        return out
+    }
+}
+
+// An empty index of vectors with dim dimensions.
+fn index(dim: int, metric: int): Index throws VectorError {
+    return indexWith(dim, metric, options())
+}
+
+fn indexWith(dim: int, metric: int, o: Options): Index throws VectorError {
+    let h: VxIndex? = vx.create(dim, metric, o.m, o.efConstruction, o.ef, o.seed)
+    if (h == null) {
+        throw VectorError(vx.lastError(), ARGUMENT)
+    }
+
+    return Index { h: h }
+}
+
+// An index saved with save.
+fn load(path: string): Index throws VectorError {
+    let h: VxIndex? = vx.load(path)
+    if (h == null) {
+        let message: string = vx.lastError()
+        if (message.startsWith("cannot read")) {
+            throw VectorError(message, IO)
+        }
+
+        throw VectorError(message, FORMAT)
+    }
+
+    return Index { h: h }
+}
+
+fn stageVector(v: double[]): void throws VectorError {
+    if (vx.stageBegin(v.len()) != 0) {
+        throw VectorError("out of memory", MEMORY)
+    }
+
+    for (let i: int = 0; i < v.len(); i = i + 1) {
+        vx.stage(i, v[i])
+    }
+}
+
+fn failure(): VectorError {
+    let message: string = vx.lastError()
+    if (message.contains("dimensions")) {
+        return VectorError(message, DIMENSION)
+    }
+
+    if (message == "out of memory") {
+        return VectorError(message, MEMORY)
+    }
+
+    return VectorError(message, ARGUMENT)
+}
+
+// Arithmetic on vectors, in double precision.
+
+fn dot(a: double[], b: double[]): double throws VectorError {
+    sameLength(a, b)
+    let s: double = 0.0
+    for (let i: int = 0; i < a.len(); i = i + 1) {
+        s = s + a[i] * b[i]
+    }
+
+    return s
+}
+
+// Cosine similarity, from -1 to 1; 0 when either vector is all zeros.
+fn cosine(a: double[], b: double[]): double throws VectorError {
+    sameLength(a, b)
+    let ab: double = 0.0
+    let aa: double = 0.0
+    let bb: double = 0.0
+    for (let i: int = 0; i < a.len(); i = i + 1) {
+        ab = ab + a[i] * b[i]
+        aa = aa + a[i] * a[i]
+        bb = bb + b[i] * b[i]
+    }
+
+    if (aa == 0.0 || bb == 0.0) {
+        return 0.0
+    }
+
+    return ab / (math.sqrt(aa) * math.sqrt(bb))
+}
+
+// Euclidean distance.
+fn l2(a: double[], b: double[]): double throws VectorError {
+    sameLength(a, b)
+    let s: double = 0.0
+    for (let i: int = 0; i < a.len(); i = i + 1) {
+        let d: double = a[i] - b[i]
+        s = s + d * d
+    }
+
+    return math.sqrt(s)
+}
+
+// The vector scaled to length 1; a zero vector is returned as it is.
+fn normalize(v: double[]): double[] {
+    let s: double = 0.0
+    foreach (v as x) {
+        s = s + x * x
+    }
+
+    let out: double[] = []
+    if (s == 0.0) {
+        return v[:]
+    }
+
+    let inv: double = 1.0 / math.sqrt(s)
+    foreach (v as x) {
+        out.push(x * inv)
+    }
+
+    return out
+}
+
+fn sameLength(a: double[], b: double[]): void throws VectorError {
+    if (a.len() != b.len()) {
+        throw VectorError("the vectors have ${a.len()} and ${b.len()} dimensions", DIMENSION)
+    }
+}
+
+// pgvector.
+
+// A vector as pgvector writes it, "[0.1,0.2,0.3]", each number the shortest
+// text that reads back exactly: bind it as a parameter and cast, `$1::vector`.
+fn literal(v: double[]): string {
+    let b = StringBuilder()
+    b.append("[")
+    for (let i: int = 0; i < v.len(); i = i + 1) {
+        if (i > 0) {
+            b.append(",")
+        }
+
+        b.append(vx.format(v[i]))
+    }
+
+    b.append("]")
+    return b.toString()
+}
+
+// A vector from pgvector's text form, as a query returns it.
+fn parse(text: string): double[] throws VectorError {
+    let t: string = text.trim()
+    if (!t.startsWith("[") || !t.endsWith("]")) {
+        throw VectorError("not a vector: " + clip(t), ARGUMENT)
+    }
+
+    let out: double[] = []
+    let inner: string = t.substring(1, t.len() - 1).trim()
+    if (inner.isEmpty()) {
+        return out
+    }
+
+    foreach (inner.split(",") as part) {
+        let p: string = part.trim()
+        if (!isNumber(p)) {
+            throw VectorError("not a number in a vector: " + clip(p), ARGUMENT)
+        }
+
+        out.push(str.toDouble(p))
+    }
+
+    return out
+}
+
+// pgvector's operator for a metric: <-> for L2, <=> for cosine, <#> for dot.
+// `ORDER BY embedding <=> $1::vector LIMIT 10`.
+fn operator(metric: int): string {
+    if (metric == COSINE) {
+        return "<=>"
+    }
+
+    if (metric == DOT) {
+        return "<#>"
+    }
+
+    return "<->"
+}
+
+// The operator class an HNSW index in pgvector needs for a metric:
+// `CREATE INDEX ON items USING hnsw (embedding vector_cosine_ops)`.
+fn opsClass(metric: int): string {
+    if (metric == COSINE) {
+        return "vector_cosine_ops"
+    }
+
+    if (metric == DOT) {
+        return "vector_ip_ops"
+    }
+
+    return "vector_l2_ops"
+}
+
+fn isNumber(s: string): bool {
+    if (s.isEmpty()) {
+        return false
+    }
+
+    let digits: int = 0
+    for (let i: int = 0; i < s.len(); i = i + 1) {
+        let c: string = s.substring(i, i + 1)
+        if ("0123456789".contains(c)) {
+            digits = digits + 1
+        } else if (!"+-.eE".contains(c)) {
+            return false
+        }
+    }
+
+    return digits > 0
+}
+
+fn clip(s: string): string {
+    if (s.len() > 40) {
+        return s.substring(0, 40) + "..."
+    }
+
+    return s
+}

@@ -1,0 +1,560 @@
+// log: structured logging. Records have a level, a message and typed fields,
+// and are written as logfmt text or JSON lines to stderr, stdout or a file,
+// directly or through a buffer a background thread flushes.
+//
+//     let l: log.Logger = log.new().json().with(log.str("service", "api"))
+//     l.info("request done", log.str("path", "/users").int("status", 200).ms("took", 12))
+//
+// A Logger is a value: each builder method returns a new one, and copies share
+// their destination, so one can be passed to every thread.
+import "json"
+import "num"
+import "os"
+import "str"
+
+external module sh {
+    include "log_shim.h"
+
+    type Sink closed by "log_shim_sink_free"
+    type Sampler closed by "log_shim_sampler_free"
+
+    fn std(fd: int): Sink = "log_shim_std"
+    fn file(path: string): Sink? = "log_shim_file"
+    fn buffered(base: Sink, bytes: long, flushMs: int): Sink? = "log_shim_buffered"
+    fn write(s: Sink, line: string, n: long): int = "log_shim_write"
+    fn flush(s: Sink): int = "log_shim_flush"
+    fn sinkError(s: Sink): string = "log_shim_sink_error"
+    fn lastError(): string = "log_shim_last_error"
+    fn now(): string = "log_shim_now"
+    fn number(v: double): string = "log_shim_double"
+    fn finite(v: double): int = "log_shim_finite"
+    fn sampler(first: int, thereafter: int, perMs: long): Sampler? = "log_shim_sampler"
+    fn sample(s: Sampler, level: int, msg: string, n: long): int = "log_shim_sample"
+    fn dropped(s: Sampler): long = "log_shim_dropped"
+}
+
+// Levels, as Go's slog numbers them: there is room between them for more.
+const DEBUG: int = -4
+const INFO: int = 0
+const WARN: int = 4
+const ERROR: int = 8
+
+const TEXT: int = 0
+const JSON: int = 1
+
+struct LogError(message: string) {}
+
+// Fields: typed key-value pairs, rendered as they are added, for both
+// formats. Start with log.fields(), log.str, log.num or log.err, and chain.
+struct Fields {
+    j: string // ,"key":value ...
+    t: string // " key=value" ...
+
+    private fn add(key: string, jsonValue: string, textValue: string): Fields {
+        let j = StringBuilder()
+        j.append(self.j)
+        j.append(",")
+        j.append(jsonString(key))
+        j.append(":")
+        j.append(jsonValue)
+        let t = StringBuilder()
+        t.append(self.t)
+        t.append(" ")
+        t.append(textKey(key))
+        t.append("=")
+        t.append(textValue)
+        return Fields { j: j.toString(), t: t.toString() }
+    }
+
+    fn str(key: string, value: string): Fields {
+        return self.add(key, jsonString(value), textValue(value))
+    }
+
+    fn int(key: string, value: int): Fields {
+        let v: string = str.fromInt(value)
+        return self.add(key, v, v)
+    }
+
+    fn long(key: string, value: long): Fields {
+        let v: string = str.fromLong(value)
+        return self.add(key, v, v)
+    }
+
+    // NaN and the infinities, which JSON has no numbers for, are written as
+    // the strings "NaN", "+Inf" and "-Inf".
+    fn double(key: string, value: double): Fields {
+        let v: string = sh.number(value)
+        if (sh.finite(value) == 0) {
+            return self.add(key, json.encode(v), v)
+        }
+
+        return self.add(key, v, v)
+    }
+
+    fn bool(key: string, value: bool): Fields {
+        if (value) {
+            return self.add(key, "true", "true")
+        }
+
+        return self.add(key, "false", "false")
+    }
+
+    // Any JSON: nested as it is in a JSON record, compact JSON in text.
+    fn json(key: string, value: json.Value): Fields {
+        let v: string = json.encode(value)
+        return self.add(key, v, textValue(v))
+    }
+
+    // An exception's message, under "error".
+    fn err(e: Exception): Fields {
+        return self.str("error", e.message)
+    }
+
+    // A duration in milliseconds.
+    fn ms(key: string, millis: long): Fields {
+        let v: string = str.fromLong(millis)
+        return self.add(key, v, v + "ms")
+    }
+
+    // Both sets of fields, these first.
+    fn and(other: Fields): Fields {
+        return Fields { j: self.j + other.j, t: self.t + other.t }
+    }
+
+    fn isEmpty(): bool {
+        return self.j.isEmpty()
+    }
+}
+
+fn fields(): Fields {
+    return Fields { j: "", t: "" }
+}
+
+fn none(): Fields {
+    return Fields { j: "", t: "" }
+}
+
+fn str(key: string, value: string): Fields {
+    return none().str(key, value)
+}
+
+fn num(key: string, value: int): Fields {
+    return none().int(key, value)
+}
+
+fn err(e: Exception): Fields {
+    return none().err(e)
+}
+
+struct Logger {
+    sink: Sink
+    sampler: Sampler?
+    bound: Fields
+    name: string
+    minLevel: int
+    format: int
+    stamp: bool
+
+    private fn copied(): Logger {
+        return Logger {
+            sink: self.sink,
+            sampler: self.sampler,
+            bound: self.bound,
+            name: self.name,
+            minLevel: self.minLevel,
+            format: self.format,
+            stamp: self.stamp
+        }
+    }
+
+    fn json(): Logger {
+        let n: Logger = self.copied()
+        n.format = JSON
+        return n
+    }
+
+    fn text(): Logger {
+        let n: Logger = self.copied()
+        n.format = TEXT
+        return n
+    }
+
+    // Records below this level are dropped before anything is rendered.
+    fn level(min: int): Logger {
+        let n: Logger = self.copied()
+        n.minLevel = min
+        return n
+    }
+
+    fn toStdout(): Logger {
+        let n: Logger = self.copied()
+        n.sink = stdSink(1)
+        return n
+    }
+
+    fn toStderr(): Logger {
+        let n: Logger = self.copied()
+        n.sink = stdSink(2)
+        return n
+    }
+
+    // Append to a file, created if missing (mode 0644).
+    fn toFile(path: string): Logger throws LogError {
+        let s: Sink? = sh.file(path)
+        if (s == null) {
+            throw LogError("log: cannot open ${path}: " + sh.lastError())
+        }
+
+        let n: Logger = self.copied()
+        n.sink = s
+        return n
+    }
+
+    // Write through a buffer of this many bytes, written out when it fills,
+    // every flushMs (0: only when full), on flush(), and when the program
+    // exits normally. A crash loses what is still buffered.
+    fn buffered(bytes: long, flushMs: int): Logger throws LogError {
+        let s: Sink? = sh.buffered(self.sink, bytes, flushMs)
+        if (s == null) {
+            throw LogError("log: cannot buffer: " + sh.lastError())
+        }
+
+        let n: Logger = self.copied()
+        n.sink = s
+        return n
+    }
+
+    // Fields added to every record, rendered once here.
+    fn with(more: Fields): Logger {
+        let n: Logger = self.copied()
+        n.bound = self.bound.and(more)
+        return n
+    }
+
+    // A name for the part of the program logging, written as "logger".
+    // Names nest with dots: log.new().named("db").named("pool") is "db.pool".
+    fn named(name: string): Logger {
+        let n: Logger = self.copied()
+        if (self.name.isEmpty()) {
+            n.name = name
+        } else {
+            n.name = self.name + "." + name
+        }
+
+        return n
+    }
+
+    // Leave the time out, as when the destination adds its own (systemd, a
+    // container runtime), and for tests.
+    fn withoutTime(): Logger {
+        let n: Logger = self.copied()
+        n.stamp = false
+        return n
+    }
+
+    // Keep the first `first` records of each level and message in every window
+    // of perMs, then one in every `thereafter` (none when 0). Logging in a hot
+    // loop then costs a few lines a second rather than the disk.
+    fn sample(first: int, thereafter: int, perMs: long): Logger {
+        let n: Logger = self.copied()
+        n.sampler = sh.sampler(first, thereafter, perMs)
+        return n
+    }
+
+    // How many records sampling has dropped.
+    fn dropped(): long {
+        let s: Sampler? = self.sampler
+        if (s == null) {
+            return 0
+        }
+
+        return sh.dropped(s)
+    }
+
+    fn enabled(level: int): bool {
+        return level >= self.minLevel
+    }
+
+    fn debug(msg: string, f: Fields = none()): void {
+        self.log(DEBUG, msg, f)
+    }
+
+    fn info(msg: string, f: Fields = none()): void {
+        self.log(INFO, msg, f)
+    }
+
+    fn warn(msg: string, f: Fields = none()): void {
+        self.log(WARN, msg, f)
+    }
+
+    fn error(msg: string, f: Fields = none()): void {
+        self.log(ERROR, msg, f)
+    }
+
+    // A record at any level, such as log.INFO + 2.
+    fn log(level: int, msg: string, f: Fields = none()): void {
+        if (level < self.minLevel) {
+            return
+        }
+
+        let s: Sampler? = self.sampler
+        if (s != null && sh.sample(s, level, msg, byteLen(msg)) == 0) {
+            return
+        }
+
+        let line: string = self.render(level, msg, f)
+        sh.write(self.sink, line, byteLen(line))
+    }
+
+    // The line a record would be written as, newline included.
+    fn render(level: int, msg: string, f: Fields): string {
+        let b = StringBuilder()
+        if (self.format == JSON) {
+            b.append("{")
+            if (self.stamp) {
+                b.append("\"time\":\"")
+                b.append(sh.now())
+                b.append("\",")
+            }
+
+            b.append("\"level\":\"")
+            b.append(levelName(level))
+            b.append("\"")
+            if (!self.name.isEmpty()) {
+                b.append(",\"logger\":")
+                b.append(json.encode(self.name))
+            }
+
+            b.append(",\"msg\":")
+            b.append(json.encode(msg))
+            b.append(self.bound.j)
+            b.append(f.j)
+            b.append("}\n")
+            return b.toString()
+        }
+
+        if (self.stamp) {
+            b.append("time=")
+            b.append(sh.now())
+            b.append(" ")
+        }
+
+        b.append("level=")
+        b.append(levelName(level))
+        if (!self.name.isEmpty()) {
+            b.append(" logger=")
+            b.append(textValue(self.name))
+        }
+
+        b.append(" msg=")
+        b.append(textValue(msg))
+        b.append(self.bound.t)
+        b.append(f.t)
+        b.append("\n")
+        return b.toString()
+    }
+
+    // Write out anything buffered, and sync a file to disk.
+    fn flush(): void throws LogError {
+        if (sh.flush(self.sink) != 0) {
+            throw LogError("log: write failed: " + sh.sinkError(self.sink))
+        }
+    }
+
+    // Why the last write failed, "" when none has. Logging never throws, so a
+    // full disk shows here.
+    fn writeError(): string {
+        return sh.sinkError(self.sink)
+    }
+}
+
+// Text, INFO and up, to stderr, unbuffered.
+fn new(): Logger {
+    return Logger {
+        sink: stdSink(2),
+        sampler: null,
+        bound: none(),
+        name: "",
+        minLevel: INFO,
+        format: TEXT,
+        stamp: true
+    }
+}
+
+// new(), set from LOG_LEVEL (debug, info, warn, error, or a number) and
+// LOG_FORMAT (text or json).
+fn fromEnv(): Logger throws LogError {
+    let l: Logger = new()
+    let level: string = os.env("LOG_LEVEL")
+    if (!level.isEmpty()) {
+        l = l.level(parseLevel(level))
+    }
+
+    let format: string = os.env("LOG_FORMAT").trim().toLower()
+    if (format == "json") {
+        l = l.json()
+    } else if (!format.isEmpty() && format != "text" && format != "logfmt") {
+        throw LogError("log: LOG_FORMAT must be text or json, not '${format}'")
+    }
+
+    return l
+}
+
+// "debug", "info", "warn" or "warning", "error", in any case, or a number.
+fn parseLevel(name: string): int throws LogError {
+    let n: string = name.trim().toLower()
+    if (n == "debug") {
+        return DEBUG
+    }
+
+    if (n == "info") {
+        return INFO
+    }
+
+    if (n == "warn" || n == "warning") {
+        return WARN
+    }
+
+    if (n == "error") {
+        return ERROR
+    }
+
+    let digits: string = n
+    if (n.startsWith("-") || n.startsWith("+")) {
+        digits = n.substring(1, n.len())
+    }
+
+    if (!digits.isEmpty() && digits.isDigit()) {
+        return str.toInt(n)
+    }
+
+    throw LogError("log: unknown level '${name}'")
+}
+
+// DEBUG, INFO, WARN, ERROR, and between them the nearest below with an
+// offset, as slog writes them: INFO+2, ERROR+4, DEBUG-2.
+fn levelName(level: int): string {
+    if (level < INFO) {
+        return withOffset("DEBUG", level - DEBUG)
+    }
+
+    if (level < WARN) {
+        return withOffset("INFO", level - INFO)
+    }
+
+    if (level < ERROR) {
+        return withOffset("WARN", level - WARN)
+    }
+
+    return withOffset("ERROR", level - ERROR)
+}
+
+fn withOffset(name: string, offset: int): string {
+    if (offset == 0) {
+        return name
+    }
+
+    if (offset > 0) {
+        return name + "+" + str.fromInt(offset)
+    }
+
+    return name + str.fromInt(offset)
+}
+
+fn stdSink(fd: int): Sink {
+    return sh.std(fd)
+}
+
+// A logfmt value: bare when it can be, quoted with \" \\ \n \r \t escaped
+// otherwise.
+fn textValue(v: string): string {
+    if (v.isEmpty()) {
+        return "\"\""
+    }
+
+    if (plainText(v)) {
+        return v
+    }
+
+    let b = StringBuilder()
+    b.append("\"")
+    for (let i: int = 0; i < v.len(); i = i + 1) {
+        let c: int = num.toInt(v.charAt(i))
+        if (c == 34) {
+            b.append("\\\"")
+        } else if (c == 92) {
+            b.append("\\\\")
+        } else if (c == 10) {
+            b.append("\\n")
+        } else if (c == 13) {
+            b.append("\\r")
+        } else if (c == 9) {
+            b.append("\\t")
+        } else if (c < 32 || c == 127) {
+            b.append("\\x")
+            b.append(hexByte(c))
+        } else {
+            b.append(v.substring(i, i + 1))
+        }
+    }
+
+    b.append("\"")
+    return b.toString()
+}
+
+// A logfmt key: anything that would end it becomes "_".
+fn textKey(k: string): string {
+    if (k.isEmpty()) {
+        return "_"
+    }
+
+    if (plainText(k)) {
+        return k
+    }
+
+    let b = StringBuilder()
+    for (let i: int = 0; i < k.len(); i = i + 1) {
+        let c: int = num.toInt(k.charAt(i))
+        if (c <= 32 || c == 34 || c == 61 || c == 92 || c == 127) {
+            b.append("_")
+        } else {
+            b.append(k.substring(i, i + 1))
+        }
+    }
+
+    return b.toString()
+}
+
+// Whether logfmt can write s as it is: no spaces, quotes, "=", backslashes or
+// control characters.
+fn plainText(s: string): bool {
+    for (let i: int = 0; i < s.len(); i = i + 1) {
+        let c: int = num.toInt(s.charAt(i))
+        if (c <= 32 || c == 34 || c == 61 || c == 92 || c == 127) {
+            return false
+        }
+    }
+
+    return true
+}
+
+// A JSON string: quoted as it is when nothing in it needs escaping.
+fn jsonString(s: string): string {
+    for (let i: int = 0; i < s.len(); i = i + 1) {
+        let c: int = num.toInt(s.charAt(i))
+        if (c < 32 || c == 34 || c == 92 || c == 127) {
+            return json.encode(s)
+        }
+    }
+
+    return "\"" + s + "\""
+}
+
+fn hexByte(c: int): string {
+    let digits: string = "0123456789abcdef"
+    return digits.substring(c / 16, c / 16 + 1) + digits.substring(c % 16, c % 16 + 1)
+}
+
+fn byteLen(s: string): long {
+    return num.toLong(s.len())
+}

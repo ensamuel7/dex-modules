@@ -1,0 +1,414 @@
+// metrics' tests. The http group scrapes and pushes to testdata/server.dx,
+// which test.sh starts on 127.0.0.1:5694. METRICS_ONLY=<group> runs one group.
+//
+//     ./test.sh
+import "fmt"
+import "http"
+import "os"
+import "time"
+import "github.com/ensamuel7/dex-modules/metrics"
+
+let base: string = "http://127.0.0.1:5694"
+
+fn main(): void {
+    if (!os.env("METRICS_URL").isEmpty()) {
+        base = os.env("METRICS_URL")
+    }
+
+    let only: string = os.env("METRICS_ONLY")
+    let groups: string[] = ["render", "validation", "buckets", "funcs", "concurrency", "http"]
+    foreach (groups as g) {
+        if (!only.isEmpty() && only != g) {
+            continue
+        }
+
+        let started: long = time.now()
+        try {
+            group(g)
+        } catch (e: Exception) {
+            fmt.println("FAIL ${g}: ${e.message}")
+            os.exit(1)
+        }
+
+        fmt.println("ok   ${g} (${time.now() - started} ms)")
+    }
+}
+
+fn group(g: string): void throws metrics.MetricsError {
+    if (g == "render") {
+        rendering()
+    } else if (g == "validation") {
+        validation()
+    } else if (g == "buckets") {
+        buckets()
+    } else if (g == "funcs") {
+        funcs()
+    } else if (g == "concurrency") {
+        concurrency()
+    } else if (g == "http") {
+        overHttp()
+    }
+}
+
+// The exposition text, exactly.
+fn rendering(): void throws metrics.MetricsError {
+    let reg: metrics.Registry = metrics.registry()
+    assert(reg.render() == "")
+
+    let requests: metrics.CounterVec = reg.counterVec("http_requests_total", "Requests served.", ["method", "code"])
+    let ok: metrics.Counter = requests.with(["GET", "200"])
+    ok.inc()
+    ok.inc()
+    requests.with(["POST", "500"]).add(0.5)
+    // The same labels again: the same series.
+    requests.with(["GET", "200"]).inc()
+    assert(ok.value() == 3.0)
+
+    let queue: metrics.Gauge = reg.gauge("queue_length", "Jobs waiting.\nNewest first, a \\ path.")
+    queue.set(10.0)
+    queue.dec()
+    queue.sub(2.5)
+    queue.add(0.25)
+    queue.inc()
+
+    let latency: metrics.HistogramVec = reg.histogramVec("request_seconds", "Latency.", ["path"], [0.1, 0.5, 1.0])
+    let root: metrics.Histogram = latency.with(["/"])
+    root.observe(0.05)
+    root.observe(0.1) // on a bound: counted in it
+    root.observe(0.7)
+    root.observe(3.0)
+    latency.with(["a \"quoted\"\\path\nnext"]).observe(0.2)
+    assert(root.count() == 4 && root.sum() == 3.85)
+
+    let errors: metrics.Counter = reg.counter("app_errors_total", "Errors.")
+    assert(errors.value() == 0.0)
+
+    let want: string =
+        "# HELP app_errors_total Errors.\n" +
+        "# TYPE app_errors_total counter\n" +
+        "app_errors_total 0\n" +
+        "# HELP http_requests_total Requests served.\n" +
+        "# TYPE http_requests_total counter\n" +
+        "http_requests_total{method=\"GET\",code=\"200\"} 3\n" +
+        "http_requests_total{method=\"POST\",code=\"500\"} 0.5\n" +
+        "# HELP queue_length Jobs waiting.\\nNewest first, a \\\\ path.\n" +
+        "# TYPE queue_length gauge\n" +
+        "queue_length 7.75\n" +
+        "# HELP request_seconds Latency.\n" +
+        "# TYPE request_seconds histogram\n" +
+        "request_seconds_bucket{path=\"/\",le=\"0.1\"} 2\n" +
+        "request_seconds_bucket{path=\"/\",le=\"0.5\"} 2\n" +
+        "request_seconds_bucket{path=\"/\",le=\"1\"} 3\n" +
+        "request_seconds_bucket{path=\"/\",le=\"+Inf\"} 4\n" +
+        "request_seconds_sum{path=\"/\"} 3.85\n" +
+        "request_seconds_count{path=\"/\"} 4\n" +
+        "request_seconds_bucket{path=\"a \\\"quoted\\\"\\\\path\\nnext\",le=\"0.1\"} 0\n" +
+        "request_seconds_bucket{path=\"a \\\"quoted\\\"\\\\path\\nnext\",le=\"0.5\"} 1\n" +
+        "request_seconds_bucket{path=\"a \\\"quoted\\\"\\\\path\\nnext\",le=\"1\"} 1\n" +
+        "request_seconds_bucket{path=\"a \\\"quoted\\\"\\\\path\\nnext\",le=\"+Inf\"} 1\n" +
+        "request_seconds_sum{path=\"a \\\"quoted\\\"\\\\path\\nnext\"} 0.2\n" +
+        "request_seconds_count{path=\"a \\\"quoted\\\"\\\\path\\nnext\"} 1\n"
+    let got: string = reg.render()
+    if (got != want) {
+        fmt.println("got:\n" + got)
+    }
+
+    assert(got == want)
+
+    // Values as Prometheus reads them.
+    let vreg: metrics.Registry = metrics.registry()
+    let g: metrics.Gauge = vreg.gauge("odd_values", "")
+    foreach ([0.1, 1000000000000000000000.0, -2.0, 123456789.125, 1.0 / 3.0] as v) {
+        g.set(v)
+        let line: string = lastLine(vreg.render())
+        assert(line.startsWith("odd_values "))
+    }
+
+    g.set(0.1)
+    assert(lastLine(vreg.render()) == "odd_values 0.1")
+    g.set(1.0 / 3.0)
+    assert(lastLine(vreg.render()) == "odd_values 0.3333333333333333")
+    g.set(1000000000000000000000.0)
+    assert(lastLine(vreg.render()) == "odd_values 1e+21")
+    g.set(metrics.inf())
+    assert(lastLine(vreg.render()) == "odd_values +Inf")
+    g.set(0.0 - metrics.inf())
+    assert(lastLine(vreg.render()) == "odd_values -Inf")
+    g.set(metrics.nan())
+    assert(lastLine(vreg.render()) == "odd_values NaN")
+
+    // A gauge at the current time, and since() in seconds.
+    let last: metrics.Gauge = reg.gauge("last_success_seconds", "")
+    last.setToNow()
+    assert(last.value() > 1700000000.0)
+    let h: metrics.Histogram = reg.histogram("op_seconds", "", metrics.defaultBuckets())
+    let t0: long = time.nowNs()
+    time.sleep(20)
+    h.since(t0)
+    assert(h.count() == 1 && h.sum() >= 0.02 && h.sum() < 1.0)
+}
+
+fn validation(): void {
+    let reg: metrics.Registry = metrics.registry()
+    expectCode(fn(): void {
+        reg.counter("9starts_with_digit", "")
+    }, metrics.INVALID_NAME)
+    expectCode(fn(): void {
+        reg.counter("has-dash", "")
+    }, metrics.INVALID_NAME)
+    expectCode(fn(): void {
+        reg.counter("", "")
+    }, metrics.INVALID_NAME)
+    expectCode(fn(): void {
+        reg.counterVec("ok_total", "", ["bad:colon"])
+    }, metrics.INVALID_NAME)
+    expectCode(fn(): void {
+        reg.counterVec("ok_total", "", ["__reserved"])
+    }, metrics.INVALID_NAME)
+    expectCode(fn(): void {
+        reg.counterVec("ok_total", "", ["a", "a"])
+    }, metrics.INVALID_NAME)
+    expectCode(fn(): void {
+        reg.histogramVec("h_seconds", "", ["le"], [1.0])
+    }, metrics.INVALID_NAME)
+    expectCode(fn(): void {
+        reg.histogram("h2_seconds", "", [1.0, 1.0])
+    }, metrics.INVALID_BUCKETS)
+    expectCode(fn(): void {
+        reg.histogram("h3_seconds", "", [2.0, 1.0])
+    }, metrics.INVALID_BUCKETS)
+    expectCode(fn(): void {
+        reg.histogram("h4_seconds", "", [metrics.inf()])
+    }, metrics.INVALID_BUCKETS)
+
+    // Colons are allowed in metric names, and le on other kinds.
+    expectNone(fn(): void {
+        reg.counter("job:requests:rate5m", "")
+        reg.gaugeVec("ok_gauge", "", ["le", "_x"])
+    })
+
+    // Duplicates, including a histogram's sample names.
+    expectNone(fn(): void {
+        reg.counter("dup_total", "")
+        reg.histogram("lat", "", [1.0])
+    })
+    expectCode(fn(): void {
+        reg.gauge("dup_total", "")
+    }, metrics.DUPLICATE)
+    expectCode(fn(): void {
+        reg.counter("lat_count", "")
+    }, metrics.DUPLICATE)
+    expectCode(fn(): void {
+        reg.gauge("lat_bucket", "")
+    }, metrics.DUPLICATE)
+
+    // Label counts.
+    let v: metrics.CounterVec = expectVec(reg)
+    expectCode(fn(): void {
+        v.with(["only-one"])
+    }, metrics.LABEL_COUNT)
+    expectCode(fn(): void {
+        v.with(["a", "b", "c"])
+    }, metrics.LABEL_COUNT)
+
+    // A counter does not go down.
+    expectCode(fn(): void {
+        v.with(["a", "b"]).add(-1.0)
+    }, metrics.NEGATIVE)
+
+    // A failed registration leaves no trace in the output.
+    assert(!reg.render().contains("has-dash") && !reg.render().contains("h2_seconds"))
+}
+
+fn expectVec(reg: metrics.Registry): metrics.CounterVec {
+    try {
+        return reg.counterVec("vec_total", "", ["x", "y"])
+    } catch (e: metrics.MetricsError) {
+        fmt.println(e.message)
+    }
+
+    assert(false)
+    return expectVec(reg)
+}
+
+fn buckets(): void throws metrics.MetricsError {
+    let d: double[] = metrics.defaultBuckets()
+    assert(d.len() == 11 && d[0] == 0.005 && d[10] == 10.0)
+    let l: double[] = metrics.linearBuckets(1.0, 2.5, 4)
+    assert(l.len() == 4 && l[0] == 1.0 && l[3] == 8.5)
+    let e: double[] = metrics.exponentialBuckets(0.001, 10.0, 4)
+    assert(e.len() == 4 && e[0] == 0.001 && e[3] > 0.99 && e[3] < 1.01)
+    expectCode(fn(): void {
+        metrics.linearBuckets(0.0, 0.0, 3)
+    }, metrics.INVALID_BUCKETS)
+    expectCode(fn(): void {
+        metrics.linearBuckets(0.0, 1.0, 0)
+    }, metrics.INVALID_BUCKETS)
+    expectCode(fn(): void {
+        metrics.exponentialBuckets(0.0, 2.0, 3)
+    }, metrics.INVALID_BUCKETS)
+    expectCode(fn(): void {
+        metrics.exponentialBuckets(1.0, 1.0, 3)
+    }, metrics.INVALID_BUCKETS)
+
+    // Values far below and above every bound.
+    let reg: metrics.Registry = metrics.registry()
+    let h: metrics.Histogram = reg.histogram("x", "", l)
+    h.observe(-100.0)
+    h.observe(1000.0)
+    let text: string = reg.render()
+    assert(text.contains("x_bucket{le=\"1\"} 1\n") && text.contains("x_bucket{le=\"8.5\"} 1\n"))
+    assert(text.contains("x_bucket{le=\"+Inf\"} 2\n") && text.contains("x_count 2\n") && text.contains("x_sum 900\n"))
+}
+
+fn funcs(): void throws metrics.MetricsError {
+    let reg: metrics.Registry = metrics.registry()
+    let calls: int[] = [0]
+    reg.gaugeFunc("pool_size", "Connections in the pool.", fn(): double {
+        calls[0] = calls[0] + 1
+        return 4.0
+    })
+    // A func that itself registers and updates metrics does not deadlock the render.
+    let side: metrics.Counter = reg.counter("side_total", "")
+    reg.counterFunc("reads_total", "Reads, counted elsewhere.", fn(): double {
+        side.inc()
+        return 12.0
+    })
+    let text: string = reg.render()
+    assert(text.contains("# TYPE pool_size gauge\npool_size 4\n"))
+    assert(text.contains("# TYPE reads_total counter\nreads_total 12\n"))
+    assert(calls[0] == 1)
+    reg.render()
+    assert(calls[0] == 2 && side.value() == 2.0)
+    expectCode(fn(): void {
+        reg.gaugeFunc("pool_size", "", fn(): double {
+            return 0.0
+        })
+    }, metrics.DUPLICATE)
+
+    reg.withProcessMetrics()
+    let p: string = reg.render()
+    assert(p.contains("# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total "))
+    assert(p.contains("# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes "))
+    assert(p.contains("# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1"))
+    assert(!p.contains("process_resident_memory_bytes 0\n"))
+}
+
+// Eight threads on one child, on a labelled family, and on one histogram: no
+// update is lost.
+fn hammer(c: metrics.Counter, v: metrics.CounterVec, h: metrics.Histogram, n: int): int {
+    for (let i: int = 0; i < n; i = i + 1) {
+        c.inc()
+        h.observe(0.3)
+        if (i % 100 == 0) {
+            try {
+                v.with(["k${i % 7}"]).inc()
+            } catch (e: metrics.MetricsError) {
+                return -1
+            }
+        }
+    }
+
+    return n
+}
+
+fn concurrency(): void throws metrics.MetricsError {
+    let reg: metrics.Registry = metrics.registry()
+    let c: metrics.Counter = reg.counter("hits_total", "")
+    let v: metrics.CounterVec = reg.counterVec("keyed_total", "", ["k"])
+    let h: metrics.Histogram = reg.histogram("obs", "", [0.1, 0.5])
+    let n: int = 50000
+    let tasks: int[] = []
+    let t1 = spawn hammer(c, v, h, n)
+    let t2 = spawn hammer(c, v, h, n)
+    let t3 = spawn hammer(c, v, h, n)
+    let t4 = spawn hammer(c, v, h, n)
+    let t5 = spawn hammer(c, v, h, n)
+    let t6 = spawn hammer(c, v, h, n)
+    let t7 = spawn hammer(c, v, h, n)
+    let t8 = spawn hammer(c, v, h, n)
+    // Scrapes while they run.
+    for (let i: int = 0; i < 20; i = i + 1) {
+        reg.render()
+    }
+
+    tasks.push(receive(t1))
+    tasks.push(receive(t2))
+    tasks.push(receive(t3))
+    tasks.push(receive(t4))
+    tasks.push(receive(t5))
+    tasks.push(receive(t6))
+    tasks.push(receive(t7))
+    tasks.push(receive(t8))
+    assert(!tasks.contains(-1))
+    assert(c.value() == 400000.0)
+    assert(h.count() == 400000 && h.sum() > 119999.0 && h.sum() < 120001.0)
+    let total: double = 0.0
+    for (let k: int = 0; k < 7; k = k + 1) {
+        total = total + v.with(["k${k}"]).value()
+    }
+
+    assert(total == 4000.0)
+}
+
+// Against testdata/server.dx, which test.sh starts.
+fn overHttp(): void throws metrics.MetricsError {
+    let r: http.HttpResponse = http.get(base + "/metrics")
+    assert(r.statusCode == 200)
+    assert(r.contentType == "text/plain; version=0.0.4; charset=utf-8")
+    assert(r.body == "# HELP scrapes_total Scrapes.\n# TYPE scrapes_total counter\nscrapes_total 1\n")
+
+    // Metrics registered after the server started are served too.
+    assert(http.post(base + "/late", "").statusCode == 200)
+    assert(http.get(base + "/metrics").body.contains("late 2\n"))
+
+    let reg: metrics.Registry = metrics.registry()
+    reg.counter("pushed_total", "Pushed.").inc()
+    reg.push(base + "/", "nightly-backup")
+    reg.push(base, "a/b c")
+    let got: string[] = http.get(base + "/pushed").body.split("\n---\n")
+    assert(got.len() == 5 && got[0] == "nightly-backup")
+    assert(got[1] == "text/plain; version=0.0.4; charset=utf-8" && got[2].contains("pushed_total 1\n"))
+    assert(got[3] == "b64:YS9iIGM=")
+    expectCode(fn(): void {
+        reg.push(base + "/broken", "x")
+    }, 400)
+    expectCode(fn(): void {
+        reg.push("http://127.0.0.1:1", "x")
+    }, metrics.PUSH)
+
+    // Not a scrape: other methods and paths.
+    assert(http.get(base + "/other").statusCode == 404)
+}
+
+// Helpers.
+
+fn lastLine(text: string): string {
+    let lines: string[] = text.trim().split("\n")
+    return lines[lines.len() - 1]
+}
+
+fn expectCode(f: fn(): void, code: int): void {
+    try {
+        f()
+    } catch (e: metrics.MetricsError) {
+        if (e.code != code) {
+            fmt.println("expected code ${code}, got ${e.code}: ${e.message}")
+            assert(false)
+        }
+
+        return
+    }
+
+    fmt.println("expected code ${code}, nothing was thrown")
+    assert(false)
+}
+
+fn expectNone(f: fn(): void): void {
+    try {
+        f()
+    } catch (e: metrics.MetricsError) {
+        fmt.println("unexpected: " + e.message)
+        assert(false)
+    }
+}

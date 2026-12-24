@@ -1,0 +1,70 @@
+// Nanoseconds per update: inc on a resolved child from one thread and from
+// eight at once, observe on a histogram, and with() resolving a child.
+//
+//     ./test.sh bench
+import "fmt"
+import "num"
+import "time"
+import "github.com/ensamuel7/dex-modules/metrics"
+
+const N: int = 2000000
+
+fn incs(c: metrics.Counter, n: int): int {
+    for (let i: int = 0; i < n; i = i + 1) {
+        c.inc()
+    }
+
+    return n
+}
+
+fn main(): void {
+    try {
+        run()
+    } catch (e: metrics.MetricsError) {
+        fmt.println(e.message)
+    }
+}
+
+fn run(): void throws metrics.MetricsError {
+    let reg: metrics.Registry = metrics.registry()
+    let c: metrics.Counter = reg.counterVec("bench_total", "", ["k"]).with(["a"])
+    let t0: long = time.nowNs()
+    incs(c, N)
+    report("inc, 1 thread", t0, N)
+
+    let t1: long = time.nowNs()
+    let a = spawn incs(c, N)
+    let b = spawn incs(c, N)
+    let d = spawn incs(c, N)
+    let e = spawn incs(c, N)
+    let f = spawn incs(c, N)
+    let g = spawn incs(c, N)
+    let h = spawn incs(c, N)
+    let k = spawn incs(c, N)
+    let done: int =
+        receive(a) + receive(b) + receive(d) + receive(e) + receive(f) + receive(g) + receive(h) + receive(k)
+    report("inc, 8 threads on one child (per update)", t1, done)
+
+    let hist: metrics.Histogram = reg.histogram("bench_seconds", "", metrics.defaultBuckets())
+    let t2: long = time.nowNs()
+    for (let i: int = 0; i < N; i = i + 1) {
+        hist.observe(0.07)
+    }
+
+    report("observe, 11 buckets", t2, N)
+
+    let vec: metrics.CounterVec = reg.counterVec("bench_with_total", "", ["method", "code"])
+    let labels: string[] = ["GET", "200"]
+    let t3: long = time.nowNs()
+    for (let i: int = 0; i < N / 10; i = i + 1) {
+        vec.with(labels).inc()
+    }
+
+    report("with([2 labels]).inc()", t3, N / 10)
+}
+
+fn report(what: string, startNs: long, n: int): void {
+    let ns: double = num.toDouble(time.nowNs() - startNs) / num.toDouble(n)
+    let tenths: double = num.toDouble(num.toInt(ns * 10.0)) / 10.0
+    fmt.println("${what}: ${tenths} ns")
+}

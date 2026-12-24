@@ -1,0 +1,717 @@
+// metrics: Prometheus metrics for Dex services. Counters, gauges and
+// histograms, with or without labels, exposed in the text format Prometheus
+// scrapes.
+//
+//     let reg: metrics.Registry = metrics.registry()
+//     let requests: metrics.CounterVec = reg.counterVec("http_requests_total", "Requests served", ["method", "code"])
+//     requests.with(["GET", "200"]).inc()
+//     reg.serve(9100)                        // GET /metrics
+//
+// Updates are lock-free atomics on cells that live in C, so a metric can be
+// bumped from any thread. Resolve a labelled child once with with() and keep it
+// on a hot path: with() takes a lock and looks the labels up, inc() does not.
+import "crypto"
+import "http"
+import "json"
+import "num"
+import "time"
+
+external module ms {
+    include "metrics_shim.h"
+
+    type Store closed by "metrics_shim_store_free"
+
+    fn storeNew(): Store = "metrics_shim_store_new"
+    fn lock(s: Store): void = "metrics_shim_lock"
+    fn unlock(s: Store): void = "metrics_shim_unlock"
+    fn alloc(s: Store, n: long): long = "metrics_shim_alloc"
+    fn add(s: Store, i: long, v: double): void = "metrics_shim_add"
+    fn set(s: Store, i: long, v: double): void = "metrics_shim_set"
+    fn get(s: Store, i: long): double = "metrics_shim_get"
+    fn count(s: Store, i: long): void = "metrics_shim_count"
+    fn counted(s: Store, i: long): long = "metrics_shim_counted"
+    fn format(v: double): string = "metrics_shim_format"
+    fn inf(sign: int): double = "metrics_shim_inf"
+    fn nan(): double = "metrics_shim_nan"
+    fn isFinite(v: double): int = "metrics_shim_is_finite"
+    fn now(): double = "metrics_shim_now"
+    fn cpuSeconds(): double = "metrics_shim_cpu_seconds"
+    fn rss(): double = "metrics_shim_rss"
+}
+
+// MetricsError.code.
+const INVALID_NAME: int = 1 // a metric or label name Prometheus does not allow
+const DUPLICATE: int = 2 // a metric registered twice
+const LABEL_COUNT: int = 3 // with() given the wrong number of label values
+const INVALID_BUCKETS: int = 4 // histogram buckets not increasing, or a bucket helper's bad arguments
+const NEGATIVE: int = 5 // a counter asked to go down
+const FULL: int = 6 // the registry ran out of cells (16 million)
+const PUSH: int = 7 // the Pushgateway could not be reached; otherwise the code is its HTTP status
+
+const COUNTER: int = 1
+const GAUGE: int = 2
+const HISTOGRAM: int = 3
+
+const CONTENT_TYPE: string = "text/plain; version=0.0.4; charset=utf-8"
+
+struct MetricsError(message: string, code: int) {}
+
+// Children: what updates are made through. Copies share their cells.
+
+// A value that only goes up: requests served, bytes sent, errors.
+struct Counter {
+    h: Store
+    cell: long
+
+    fn inc(): void {
+        ms.add(self.h, self.cell, 1.0)
+    }
+
+    fn add(v: double): void throws MetricsError {
+        if (v < 0.0) {
+            throw MetricsError("metrics: a counter cannot go down (add ${v})", NEGATIVE)
+        }
+
+        ms.add(self.h, self.cell, v)
+    }
+
+    // The current value, mostly for tests.
+    fn value(): double {
+        return ms.get(self.h, self.cell)
+    }
+}
+
+// A value that goes up and down: queue length, connections open, temperature.
+struct Gauge {
+    h: Store
+    cell: long
+
+    fn set(v: double): void {
+        ms.set(self.h, self.cell, v)
+    }
+
+    fn inc(): void {
+        ms.add(self.h, self.cell, 1.0)
+    }
+
+    fn dec(): void {
+        ms.add(self.h, self.cell, -1.0)
+    }
+
+    fn add(v: double): void {
+        ms.add(self.h, self.cell, v)
+    }
+
+    fn sub(v: double): void {
+        ms.add(self.h, self.cell, 0.0 - v)
+    }
+
+    // The current Unix time in seconds, as for "last success" gauges.
+    fn setToNow(): void {
+        ms.set(self.h, self.cell, ms.now())
+    }
+
+    fn value(): double {
+        return ms.get(self.h, self.cell)
+    }
+}
+
+// A distribution: how many observations fell at or below each bucket bound,
+// plus their sum. Latencies in seconds are the usual case.
+struct Histogram {
+    bounds: double[] // read only, shared by every child of the family
+    h: Store
+    base: long // the first bucket's cell; then +Inf, then the sum
+
+    fn observe(v: double): void {
+        let n: int = self.bounds.len()
+        let lo: int = 0
+        let hi: int = n
+        // The first bound that v does not exceed; n for +Inf.
+        while (lo < hi) {
+            let mid: int = (lo + hi) / 2
+            if (v <= self.bounds[mid]) {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+
+        ms.count(self.h, self.base + num.toLong(lo))
+        ms.add(self.h, self.base + num.toLong(n) + 1, v)
+    }
+
+    // Observe the seconds since startNs, a value of time.nowNs().
+    fn since(startNs: long): void {
+        let ns: long = time.nowNs() - startNs
+        self.observe(num.toDouble(ns) / 1000000000.0)
+    }
+
+    // How many observations there have been.
+    fn count(): long {
+        let total: long = 0
+        for (let i: int = 0; i <= self.bounds.len(); i = i + 1) {
+            total = total + ms.counted(self.h, self.base + num.toLong(i))
+        }
+
+        return total
+    }
+
+    fn sum(): double {
+        return ms.get(self.h, self.base + num.toLong(self.bounds.len()) + 1)
+    }
+}
+
+// Families with labels: with() picks the child for one set of label values,
+// creating it on first use.
+
+struct CounterVec {
+    reg: Registry
+    family: int
+
+    fn with(values: string[]): Counter throws MetricsError {
+        return Counter { h: self.reg.h, cell: self.reg.series(self.family, values) }
+    }
+}
+
+struct GaugeVec {
+    reg: Registry
+    family: int
+
+    fn with(values: string[]): Gauge throws MetricsError {
+        return Gauge { h: self.reg.h, cell: self.reg.series(self.family, values) }
+    }
+}
+
+struct HistogramVec {
+    reg: Registry
+    family: int
+    bounds: double[]
+
+    fn with(values: string[]): Histogram throws MetricsError {
+        return Histogram { bounds: self.bounds, h: self.reg.h, base: self.reg.series(self.family, values) }
+    }
+}
+
+struct FuncDef {
+    f: fn(): double
+    family: int
+}
+
+// A set of metrics, rendered together. Copies share everything; keep one per
+// process, usually in a module-level variable.
+struct Registry {
+    h: Store
+    // Per family. Guarded by the store's lock, as are the series below.
+    names: string[]
+    helps: string[]
+    kinds: int[]
+    labels: string[] // the label names, joined by ","
+    les: string[] // a histogram's bucket bounds as le values, joined by ","
+    widths: int[] // cells per series
+    funcs: FuncDef[]
+    // Per series: its family, its rendered labels, its first cell.
+    seriesFamily: int[]
+    seriesLabels: string[]
+    seriesCell: long[]
+    keys: map[string, int] // family name and label values to series
+
+    fn counter(name: string, help: string): Counter throws MetricsError {
+        let f: int = self.register(name, help, COUNTER, [], [], false)
+        return Counter { h: self.h, cell: self.series(f, []) }
+    }
+
+    fn counterVec(name: string, help: string, labelNames: string[]): CounterVec throws MetricsError {
+        return CounterVec { reg: self.copied(), family: self.register(name, help, COUNTER, labelNames, [], false) }
+    }
+
+    fn gauge(name: string, help: string): Gauge throws MetricsError {
+        let f: int = self.register(name, help, GAUGE, [], [], false)
+        return Gauge { h: self.h, cell: self.series(f, []) }
+    }
+
+    fn gaugeVec(name: string, help: string, labelNames: string[]): GaugeVec throws MetricsError {
+        return GaugeVec { reg: self.copied(), family: self.register(name, help, GAUGE, labelNames, [], false) }
+    }
+
+    // buckets are the upper bounds, increasing; +Inf is added. See
+    // defaultBuckets, linearBuckets and exponentialBuckets.
+    fn histogram(name: string, help: string, buckets: double[]): Histogram throws MetricsError {
+        let f: int = self.register(name, help, HISTOGRAM, [], buckets, false)
+        return Histogram { bounds: buckets[:], h: self.h, base: self.series(f, []) }
+    }
+
+    fn histogramVec(
+        name: string,
+        help: string,
+        labelNames: string[],
+        buckets: double[]
+    ): HistogramVec throws MetricsError {
+        let f: int = self.register(name, help, HISTOGRAM, labelNames, buckets, false)
+        return HistogramVec { reg: self.copied(), family: f, bounds: buckets[:] }
+    }
+
+    // A gauge read when scraped: f is called on every render, on the scraping
+    // thread, without the registry's lock held.
+    fn gaugeFunc(name: string, help: string, f: fn(): double): void throws MetricsError {
+        let family: int = self.register(name, help, GAUGE, [], [], true)
+        self.funcs.push(FuncDef { f: f, family: family })
+    }
+
+    // The same for a value that only goes up, kept by something else.
+    fn counterFunc(name: string, help: string, f: fn(): double): void throws MetricsError {
+        let family: int = self.register(name, help, COUNTER, [], [], true)
+        self.funcs.push(FuncDef { f: f, family: family })
+    }
+
+    // process_cpu_seconds_total, process_resident_memory_bytes and
+    // process_start_time_seconds, as other Prometheus clients export them. The
+    // start time is when this is called, so call it early in main.
+    fn withProcessMetrics(): void throws MetricsError {
+        let started: double = ms.now()
+        self.counterFunc("process_cpu_seconds_total", "Total user and system CPU time spent in seconds.", fn(): double {
+            return ms.cpuSeconds()
+        })
+        self.gaugeFunc("process_resident_memory_bytes", "Resident memory size in bytes.", fn(): double {
+            return ms.rss()
+        })
+        self.gaugeFunc("process_start_time_seconds", "Start time of the process since unix epoch in seconds.", fn(
+        ): double {
+            return started
+        })
+    }
+
+    // Every metric in the text exposition format, version 0.0.4.
+    fn render(): string {
+        // Copy what the lock guards, then read cells and call funcs without it,
+        // so a func that touches metrics cannot deadlock.
+        ms.lock(self.h)
+        let names: string[] = self.names[:]
+        let helps: string[] = self.helps[:]
+        let kinds: int[] = self.kinds[:]
+        let les: string[] = self.les[:]
+        let funcs: FuncDef[] = self.funcs[:]
+        let seriesFamily: int[] = self.seriesFamily[:]
+        let seriesLabels: string[] = self.seriesLabels[:]
+        let seriesCell: long[] = self.seriesCell[:]
+        ms.unlock(self.h)
+
+        let order: string[] = names[:]
+        order.sort("asc")
+        let b = StringBuilder()
+        foreach (order as name) {
+            let f: int = names.indexOf(name)
+            let kind: int = kinds[f]
+            b.append("# HELP ")
+            b.append(name)
+            b.append(" ")
+            b.append(escapeHelp(helps[f]))
+            b.append("\n# TYPE ")
+            b.append(name)
+            b.append(" ")
+            b.append(kindName(kind))
+            b.append("\n")
+            foreach (funcs as fd) {
+                if (fd.family == f) {
+                    sample(b, name, "", fd.f())
+                }
+            }
+
+            for (let s: int = 0; s < seriesFamily.len(); s = s + 1) {
+                if (seriesFamily[s] != f) {
+                    continue
+                }
+
+                if (kind != HISTOGRAM) {
+                    sample(b, name, seriesLabels[s], ms.get(self.h, seriesCell[s]))
+                    continue
+                }
+
+                let bounds: string[] = les[f].split(",")
+                if (les[f].isEmpty()) {
+                    bounds = []
+                }
+
+                let cumulative: long = 0
+                for (let i: int = 0; i <= bounds.len(); i = i + 1) {
+                    cumulative = cumulative + ms.counted(self.h, seriesCell[s] + num.toLong(i))
+                    let le: string = "+Inf"
+                    if (i < bounds.len()) {
+                        le = bounds[i]
+                    }
+
+                    sample(
+                        b,
+                        name + "_bucket",
+                        joinLabels(seriesLabels[s], "le=\"" + le + "\""),
+                        num.toDouble(cumulative)
+                    )
+                }
+
+                sample(b, name + "_sum", seriesLabels[s], ms.get(self.h, seriesCell[s] + num.toLong(bounds.len()) + 1))
+                sample(b, name + "_count", seriesLabels[s], num.toDouble(cumulative))
+            }
+        }
+
+        return b.toString()
+    }
+
+    // Register GET path with the http module, answering with render().
+    fn route(path: string): void {
+        let me: Registry = self.copied()
+        http.route("GET", path, fn(): http.HttpResponse {
+            return http.response(200, me.render(), CONTENT_TYPE)
+        })
+    }
+
+    // Serve GET /metrics on every interface, which is what a Prometheus on
+    // another machine needs. Blocks; spawn it to serve beside other work.
+    fn serve(port: int): void {
+        self.serveOn("0.0.0.0", port)
+    }
+
+    fn serveOn(host: string, port: int): void {
+        self.route("/metrics")
+        http.listenOn(host, port)
+    }
+
+    // Replace this job's metrics on a Pushgateway, for batch jobs that end
+    // before they could be scraped. gatewayUrl is its base, such as
+    // "http://localhost:9091".
+    fn push(gatewayUrl: string, job: string): void throws MetricsError {
+        let url: string = trimSlash(gatewayUrl) + "/metrics/" + jobSegment(job)
+        let r: http.HttpResponse = http.requestWith(
+            "PUT",
+            url,
+            self.render(),
+            http.header("", "content-type", CONTENT_TYPE),
+            http.HttpOptions { timeoutMs: 10000 }
+        )
+        if (r.statusCode == 0) {
+            throw MetricsError("metrics: push to ${url}: " + r.body, PUSH)
+        }
+
+        if (r.statusCode != 200 && r.statusCode != 202) {
+            throw MetricsError("metrics: push to ${url}: HTTP ${r.statusCode}: " + r.body, r.statusCode)
+        }
+    }
+
+    private fn copied(): Registry {
+        return Registry {
+            h: self.h,
+            names: self.names,
+            helps: self.helps,
+            kinds: self.kinds,
+            labels: self.labels,
+            les: self.les,
+            widths: self.widths,
+            funcs: self.funcs,
+            seriesFamily: self.seriesFamily,
+            seriesLabels: self.seriesLabels,
+            seriesCell: self.seriesCell,
+            keys: self.keys
+        }
+    }
+
+    private fn register(
+        name: string,
+        help: string,
+        kind: int,
+        labelNames: string[],
+        buckets: double[],
+        fromFunc: bool
+    ): int throws MetricsError {
+        if (!validName(name, true)) {
+            throw MetricsError("metrics: invalid metric name '" + name + "'", INVALID_NAME)
+        }
+
+        let seen: string[] = []
+        foreach (labelNames as l) {
+            if (!validName(l, false) || l.startsWith("__")) {
+                throw MetricsError("metrics: invalid label name '" + l + "' on " + name, INVALID_NAME)
+            }
+
+            if (l == "le" && kind == HISTOGRAM) {
+                throw MetricsError("metrics: 'le' is reserved on histogram " + name, INVALID_NAME)
+            }
+
+            if (seen.contains(l)) {
+                throw MetricsError("metrics: label '" + l + "' given twice on " + name, INVALID_NAME)
+            }
+
+            seen.push(l)
+        }
+
+        let les: string[] = []
+        for (let i: int = 0; i < buckets.len(); i = i + 1) {
+            if (ms.isFinite(buckets[i]) == 0 || (i > 0 && buckets[i] <= buckets[i - 1])) {
+                throw MetricsError(
+                    "metrics: the buckets of " + name + " must be finite and increasing",
+                    INVALID_BUCKETS
+                )
+            }
+
+            les.push(ms.format(buckets[i]))
+        }
+
+        let width: int = 1
+        if (kind == HISTOGRAM) {
+            width = buckets.len() + 2
+        }
+
+        ms.lock(self.h)
+        defer ms.unlock(self.h)
+        // A histogram's name_bucket, name_sum and name_count, and the others,
+        // must not collide either.
+        if (self.names.contains(name) || self.taken(name)) {
+            throw MetricsError("metrics: " + name + " is already registered", DUPLICATE)
+        }
+
+        self.names.push(name)
+        self.helps.push(help)
+        self.kinds.push(kind)
+        self.labels.push(joined(labelNames, ","))
+        self.les.push(joined(les, ","))
+        let widths: int[] = self.widths
+        if (fromFunc) {
+            widths.push(0)
+        } else {
+            widths.push(width)
+        }
+
+        return self.names.len() - 1
+    }
+
+    // Whether name is a sample name of a registered histogram, or a histogram's
+    // sample names would be one of the registered names.
+    private fn taken(name: string): bool {
+        for (let f: int = 0; f < self.names.len(); f = f + 1) {
+            let other: string = self.names[f]
+            if (
+                self.kinds[f] == HISTOGRAM &&
+                (name == other + "_bucket" || name == other + "_sum" || name == other + "_count")
+            ) {
+                return true
+            }
+        }
+
+        foreach (["_bucket", "_sum", "_count"] as suffix) {
+            if (name.endsWith(suffix) && self.names.contains(name.substring(0, name.len() - suffix.len()))) {
+                let f: int = self.names.indexOf(name.substring(0, name.len() - suffix.len()))
+                if (self.kinds[f] == HISTOGRAM) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    // The first cell of the series with these label values, created on first use.
+    private fn series(family: int, values: string[]): long throws MetricsError {
+        ms.lock(self.h)
+        defer ms.unlock(self.h)
+        let labelNames: string[] = self.labels[family].split(",")
+        if (self.labels[family].isEmpty()) {
+            labelNames = []
+        }
+
+        if (values.len() != labelNames.len()) {
+            throw MetricsError(
+                "metrics: " + self.names[family] + " has ${labelNames.len()} labels, given ${values.len()} values",
+                LABEL_COUNT
+            )
+        }
+
+        let key: string = self.names[family] + json.encode(values)
+        if (self.keys.has(key)) {
+            return self.seriesCell[self.keys.get(key)]
+        }
+
+        let cell: long = ms.alloc(self.h, num.toLong(self.widths[family]))
+        if (cell < 0) {
+            throw MetricsError("metrics: the registry is full", FULL)
+        }
+
+        let parts: string[] = []
+        for (let i: int = 0; i < values.len(); i = i + 1) {
+            parts.push(labelNames[i] + "=\"" + escapeLabel(values[i]) + "\"")
+        }
+
+        self.seriesFamily.push(family)
+        self.seriesLabels.push(joined(parts, ","))
+        self.seriesCell.push(cell)
+        self.keys.set(key, self.seriesCell.len() - 1)
+        return cell
+    }
+}
+
+fn registry(): Registry {
+    let h: Store = ms.storeNew()
+    return Registry {
+        h: h,
+        names: [],
+        helps: [],
+        kinds: [],
+        labels: [],
+        les: [],
+        widths: [],
+        funcs: [],
+        seriesFamily: [],
+        seriesLabels: [],
+        seriesCell: [],
+        keys: {}
+    }
+}
+
+// Bucket helpers.
+
+// client_golang's default buckets, for latencies in seconds from 5 ms to 10 s.
+fn defaultBuckets(): double[] {
+    return [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+}
+
+// count buckets: start, start + width, ...
+fn linearBuckets(start: double, width: double, count: int): double[] throws MetricsError {
+    if (count < 1 || width <= 0.0) {
+        throw MetricsError("metrics: linearBuckets needs count >= 1 and width > 0", INVALID_BUCKETS)
+    }
+
+    let out: double[] = []
+    for (let i: int = 0; i < count; i = i + 1) {
+        out.push(start + width * num.toDouble(i))
+    }
+
+    return out
+}
+
+// count buckets: start, start * factor, ...
+fn exponentialBuckets(start: double, factor: double, count: int): double[] throws MetricsError {
+    if (count < 1 || start <= 0.0 || factor <= 1.0) {
+        throw MetricsError("metrics: exponentialBuckets needs count >= 1, start > 0 and factor > 1", INVALID_BUCKETS)
+    }
+
+    let out: double[] = []
+    let v: double = start
+    for (let i: int = 0; i < count; i = i + 1) {
+        out.push(v)
+        v = v * factor
+    }
+
+    return out
+}
+
+// The positive infinity, for gauges that need one; Dex has no literal for it.
+fn inf(): double {
+    return ms.inf(1)
+}
+
+fn nan(): double {
+    return ms.nan()
+}
+
+// Helpers.
+
+fn sample(b: StringBuilder, name: string, labels: string, v: double): void {
+    b.append(name)
+    if (!labels.isEmpty()) {
+        b.append("{")
+        b.append(labels)
+        b.append("}")
+    }
+
+    b.append(" ")
+    b.append(ms.format(v))
+    b.append("\n")
+}
+
+fn joinLabels(a: string, b: string): string {
+    if (a.isEmpty()) {
+        return b
+    }
+
+    return a + "," + b
+}
+
+fn kindName(kind: int): string {
+    if (kind == COUNTER) {
+        return "counter"
+    }
+
+    if (kind == GAUGE) {
+        return "gauge"
+    }
+
+    return "histogram"
+}
+
+// [a-zA-Z_:][a-zA-Z0-9_:]* for metric names, the same without ':' for labels.
+fn validName(name: string, colon: bool): bool {
+    if (name.isEmpty()) {
+        return false
+    }
+
+    for (let i: int = 0; i < name.len(); i = i + 1) {
+        let c: int = num.toInt(name.charAt(i))
+        let letter: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (colon && c == 58)
+        let digit: bool = c >= 48 && c <= 57
+        if (!letter && !(digit && i > 0)) {
+            return false
+        }
+    }
+
+    return true
+}
+
+fn escapeLabel(v: string): string {
+    return v.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+}
+
+fn escapeHelp(v: string): string {
+    return v.replace("\\", "\\\\").replace("\n", "\\n")
+}
+
+// The job's part of a push URL: job/<name> when the name is safe in a path,
+// else the Pushgateway's job@base64/<encoded> form.
+fn jobSegment(job: string): string {
+    for (let i: int = 0; i < job.len(); i = i + 1) {
+        let c: int = num.toInt(job.charAt(i))
+        let safe: bool =
+            (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46
+        if (!safe) {
+            let b64: string = crypto.base64Encode(job)
+                .replace("+", "-")
+                .replace("/", "_")
+            return "job@base64/" + b64
+        }
+    }
+
+    if (job.isEmpty()) {
+        return "job@base64/="
+    }
+
+    return "job/" + job
+}
+
+fn trimSlash(url: string): string {
+    if (url.endsWith("/")) {
+        return url.substring(0, url.len() - 1)
+    }
+
+    return url
+}
+
+fn joined(items: string[], sep: string): string {
+    let b = StringBuilder()
+    for (let i: int = 0; i < items.len(); i = i + 1) {
+        if (i > 0) {
+            b.append(sep)
+        }
+
+        b.append(items[i])
+    }
+
+    return b.toString()
+}
